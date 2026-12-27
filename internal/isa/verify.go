@@ -595,7 +595,7 @@ func AnalyzeAndVerifyWithOptions(insns asm.Instructions, frameUsed int16, initRe
 		}
 	}
 
-	// Phase 1: syntactic reachability from PC 0.
+	// Syntactic reachability from PC 0.
 	cfgReachable, cfgQueue := ws.cfgReachable, ws.cfgQueue
 	cfgReachable[0] = true
 	cfgQueue[0] = 0
@@ -615,7 +615,7 @@ func AnalyzeAndVerifyWithOptions(insns asm.Instructions, frameUsed int16, initRe
 		}
 	}
 
-	// Phase 2: forward fixed-point abstract interpretation on isa.Val.
+	// Forward fixed-point abstract interpretation on isa.Val.
 	attrs := make([]InsnAttr, n)
 	vals := ws.vals
 	stacks, iterSlots := ws.stacks, ws.iterSlots

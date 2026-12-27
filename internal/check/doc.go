@@ -12,7 +12,4 @@
 // ownership for kptr slots, tasks, sockets, and arena memory, and validate
 // bounded concurrency primitives, static BPF map descriptors, and stack and
 // instruction budgets.
-//
-// Package boundary: internal/check operates on MIR and loader metadata and
-// does not import internal/bpf, go/ssa, or go/packages.
 package check

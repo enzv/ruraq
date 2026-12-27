@@ -1424,7 +1424,7 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 		return err
 	}
 
-	// Step 2: Enter RCU read-side critical section when required by sleepable contract.
+	// Enter RCU read-side critical section when required by sleepable contract.
 	if useRCU {
 		b.emit(
 			asm.StoreMem(asm.R10, b.ksockScratch+8, asm.R0, asm.DWord),
@@ -1433,7 +1433,7 @@ func (b *backend) lowerKptrAcquireIR(call *InstructionIR, op dynamicObjectCall) 
 		)
 	}
 
-	// Step 3: Protected read of kptr slot.
+	// Protected read of kptr slot.
 	b.emit(
 		asm.LoadMem(asm.R1, asm.R0, 0, asm.DWord),
 		asm.JEq.Imm(asm.R1, 0, empty),
@@ -1492,7 +1492,7 @@ func (b *backend) lowerKptrSwapOrStoreIR(call *InstructionIR, op dynamicObjectCa
 		return err
 	}
 
-	// Step 2: Load new reference into R2 and exchange.
+	// Load new reference into R2 and exchange.
 	if op.InputNil {
 		b.emit(asm.Mov.Imm(asm.R2, 0))
 	} else {
@@ -2002,7 +2002,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 	failEIO := b.valueLabelIR(call.ID, "file_readat_eio")
 	done := b.valueLabelIR(call.ID, "file_readat_done")
 
-	// 1. Validate signed 64-bit offset before any dereference or dynptr init.
+	// Validate signed 64-bit offset before any dereference or dynptr init.
 	if err := b.loadIR(offVal, asm.R0); err != nil {
 		return err
 	}
@@ -2011,7 +2011,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		asm.StoreMem(asm.R10, scratchOff, asm.R0, asm.DWord),
 	)
 
-	// 2. Reject nil file payload before returning (0, nil) on empty buffers.
+	// Reject nil file payload before returning (0, nil) on empty buffers.
 	if err := b.loadIR(fileVal, asm.R1); err != nil {
 		return err
 	}
@@ -2019,7 +2019,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 	b.emitCoreFieldLoad(asm.R1, asm.R1, binaryParametersProjection.Root, 0, asm.DWord)
 	b.emit(asm.JEq.Imm(asm.R1, 0, failEFAULT))
 
-	// 3. Validate destination slice length; zero-length reads return (0, nil).
+	// Validate destination slice length; zero-length reads return (0, nil).
 	if err := b.loadSliceDescriptorIR(sliceVal, "len", asm.R2); err != nil {
 		return err
 	}
@@ -2039,13 +2039,13 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		readFailEIO := b.valueLabelIR(call.ID, "file_readat_read_eio")
 		cleanup := b.valueLabelIR(call.ID, "file_readat_cleanup")
 
-		// 4. Save destination buffer pointer.
+		// Save destination buffer pointer.
 		if err := b.loadIR(sliceVal, asm.R0); err != nil {
 			return err
 		}
 		b.emit(asm.StoreMem(asm.R10, scratchDst, asm.R0, asm.DWord))
 
-		// 5. Reload bprm->file pointer and validate readable regular file via CO-RE.
+		// Reload bprm->file pointer and validate readable regular file via CO-RE.
 		if err := b.loadIR(fileVal, asm.R1); err != nil {
 			return err
 		}
@@ -2068,7 +2068,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 			asm.JNE.Imm(asm.R2, sIfregVal, failEINVAL),
 		)
 
-		// 6. Compute bounded read amount against signed 64-bit inode.i_size.
+		// Compute bounded read amount against signed 64-bit inode.i_size.
 		b.emitCoreFieldLoad(asm.R4, asm.R3, kernelInodeProjection.Root, 1, asm.DWord)
 		b.emit(
 			asm.JSLT.Imm(asm.R4, 0, failEIO),
@@ -2086,7 +2086,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 			asm.StoreMem(asm.R10, scratchAmount, asm.R2, asm.DWord),
 		)
 
-		// 7. Initialize file dynptr on dedicated 16-byte aligned stack slot.
+		// Initialize file dynptr on dedicated 16-byte aligned stack slot.
 		// Once bpf_dynptr_from_file is called, every exit path MUST call
 		// bpf_dynptr_file_discard, including constructor failure.
 		b.emit(
@@ -2105,7 +2105,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 			asm.Ja.Label(cleanup),
 		)
 
-		// 8. Perform bounded 64-bit-offset read through bpf_dynptr_read.
+		// Perform bounded 64-bit-offset read through bpf_dynptr_read.
 		b.mark(initOK)
 		b.emit(
 			asm.LoadMem(asm.R1, asm.R10, scratchDst, asm.DWord),
@@ -2146,7 +2146,7 @@ func (b *backend) lowerKernelFileReadAtIR(call *InstructionIR, fileVal, sliceVal
 		b.mark(readFailEIO)
 		b.emitTupleErrno(ptrOff, errOff, uint64(linuxErrnoEIO))
 
-		// 9. Unconditionally release the file dynptr.
+		// Unconditionally release the file dynptr.
 		b.mark(cleanup)
 		b.emitSlotKfuncCall(b.fileDynptrSlot, "bpf_dynptr_file_discard")
 		b.emit(asm.Ja.Label(done))

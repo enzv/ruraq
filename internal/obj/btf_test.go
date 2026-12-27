@@ -784,7 +784,7 @@ func TestBuildBTFKsymVarsAndWeakSymtab(t *testing.T) {
 }
 
 func TestBTFEnum64TypeTagOrderAndPointerTagRejection(t *testing.T) {
-	// 1. BTFTagPointer must always place TypeTag outside Const/Volatile (PTR -> TYPE_TAG -> CONST -> T).
+	// BTFTagPointer must always place TypeTag outside Const/Volatile (PTR -> TYPE_TAG -> CONST -> T).
 	inner := &btf.Const{Type: &btf.TypeTag{Value: "inner", Type: btfInt("u32", 4, 0)}}
 	tagged := BTFTagPointer(btfPtr(inner), "outer")
 	tt1, ok := tagged.Target.(*btf.TypeTag)
@@ -799,7 +799,7 @@ func TestBTFEnum64TypeTagOrderAndPointerTagRejection(t *testing.T) {
 		t.Fatalf("qualifier = %T, want *btf.Const inside TypeTag chain", tt2.Type)
 	}
 
-	// 2. BTFTypeForGoWithEnum64 emits 8-byte btf.Enum when enabled, and falls back to Typedef->Int when disabled.
+	// BTFTypeForGoWithEnum64 emits 8-byte btf.Enum when enabled, and falls back to Typedef->Int when disabled.
 	pkg := types.NewPackage("example.com/e64", "e64")
 	tn := types.NewTypeName(token.NoPos, pkg, "Mode64", nil)
 	named := types.NewNamed(tn, types.Typ[types.Int64], nil)
@@ -825,7 +825,7 @@ func TestBTFEnum64TypeTagOrderAndPointerTagRejection(t *testing.T) {
 		t.Fatalf("enabled enum64 = %#v, want signed 8-byte Enum with 2 values", enum64)
 	}
 
-	// 3. ResolveKernelProjectionFromReference rejects direct deref of __user and __percpu pointers,
+	// ResolveKernelProjectionFromReference rejects direct deref of __user and __percpu pointers,
 	// while permitting raw uintptr address reads.
 	u32 := btfInt("u32", 4, 0)
 	u64 := btfInt("u64", 8, 0)

@@ -320,7 +320,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("TrustedVNIs.Put(%d): %v", trustedVNI, err)
 	}
 
-	// 1. QinQ + IPv6/TCP -> verify bpf_flow_keys fields.
+	// QinQ + IPv6/TCP -> verify bpf_flow_keys fields.
 	src6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
 	dst6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
 	qinqOpts := &ebpf.RunOptions{
@@ -342,7 +342,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("QinQ IPv6 flow keys = %x, want thoff=62, IPv6/TCP, 44321->443", keys[:48])
 	}
 
-	// 2. Authorized VXLAN + IPv4/UDP -> verify inner bpf_flow_keys.
+	// Authorized VXLAN + IPv4/UDP -> verify inner bpf_flow_keys.
 	vxlanOK := &ebpf.RunOptions{
 		Data:    buildVXLANIPv4UDPFrame(trustedVNI, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
 		DataOut: make([]byte, 128),
@@ -361,7 +361,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("VXLAN IPv4 flow keys = %x, want thoff=84, IPv4/UDP, 10.1.0.1:12345->10.1.0.2:53", keys[:24])
 	}
 
-	// 3. Unauthorized VXLAN VNI -> rejected before inner dissection.
+	// Unauthorized VXLAN VNI -> rejected before inner dissection.
 	vxlanBad := &ebpf.RunOptions{
 		Data:    buildVXLANIPv4UDPFrame(9999, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
 		DataOut: make([]byte, 128),
@@ -370,7 +370,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("Dissect.Run(VXLAN bad): %v", err)
 	}
 
-	// 4. GRE + IPv4/TCP -> verify inner bpf_flow_keys.
+	// GRE + IPv4/TCP -> verify inner bpf_flow_keys.
 	greOK := &ebpf.RunOptions{
 		Data:    buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080),
 		DataOut: make([]byte, 128),
@@ -389,7 +389,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("GRE IPv4 flow keys = %x, want thoff=58, IPv4/TCP, 10.2.0.1:50000->10.2.0.2:8080", keys[:24])
 	}
 
-	// 5. Trimmed ASCII L7 tag over authorized VXLAN -> accepted and tagged.
+	// Trimmed ASCII L7 tag over authorized VXLAN -> accepted and tagged.
 	vxlanASCIITag := &ebpf.RunOptions{
 		Data: appendPayload(
 			buildVXLANIPv4UDPFrame(trustedVNI, [4]byte{10, 1, 0, 1}, [4]byte{10, 1, 0, 2}, 12345, 53),
@@ -401,7 +401,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("Dissect.Run(VXLAN + ASCII tag): %v", err)
 	}
 
-	// 6. Valid multi-byte UTF-8 L7 tag over GRE -> accepted and tagged.
+	// Valid multi-byte UTF-8 L7 tag over GRE -> accepted and tagged.
 	greUTF8Tag := &ebpf.RunOptions{
 		Data: appendPayload(
 			buildGREIPv4TCPFrame([4]byte{10, 2, 0, 1}, [4]byte{10, 2, 0, 2}, 50000, 8080),
@@ -413,7 +413,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("Dissect.Run(GRE + UTF-8 tag): %v", err)
 	}
 
-	// 7. Stray UTF-8 continuation byte L7 tag -> rejected.
+	// Stray UTF-8 continuation byte L7 tag -> rejected.
 	strayCont := &ebpf.RunOptions{
 		Data:    buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte{' ', 0x80, 't', 'a', 'g', ' ', ' '}),
 		DataOut: make([]byte, 128),
@@ -422,7 +422,7 @@ func TestDissect(t *testing.T) {
 		t.Fatalf("Dissect.Run(stray continuation byte): %v", err)
 	}
 
-	// 8. Invalid UTF-8 byte in L7 tag -> rejected.
+	// Invalid UTF-8 byte in L7 tag -> rejected.
 	invalidUTF8 := &ebpf.RunOptions{
 		Data:    buildIPv4UDPFrame([4]byte{10, 3, 0, 1}, [4]byte{10, 3, 0, 2}, 5300, 5353, []byte{' ', 'o', 'k', 0xff, ' ', ' ', ' '}),
 		DataOut: make([]byte, 128),

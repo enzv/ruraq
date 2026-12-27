@@ -140,7 +140,7 @@ func TestExtend(t *testing.T) {
 	ampUDPFrame := buildUDPPacket(11211, [4]byte{'s', 't', 'a', 't'})
 	benignUDPFrame := buildUDPPacket(5353, [4]byte{'p', 'i', 'n', 'g'})
 
-	// Phase 1: base pipeline drops TCP SYN+FIN and passes UDP "stat".
+	// Base pipeline drops TCP SYN+FIN and passes UDP "stat".
 	ret, _, err := ingressProg.Test(synFinFrame)
 	if err != nil {
 		t.Fatalf("IngressEntry.Test(SYN+FIN): %v", err)
@@ -156,7 +156,7 @@ func TestExtend(t *testing.T) {
 		t.Fatalf("before freplace UDP stat: got %d, want XDP_PASS (2)", ret)
 	}
 
-	// Phase 2: attach freplace hot-patch live onto a standalone InspectL4L7
+	// Attach freplace hot-patch live onto a standalone InspectL4L7
 	// program (Linux forbids freplace onto a program currently stored in a
 	// prog_array); UDP "stat" flips from XDP_PASS to XDP_DROP.
 	extBaseSpec, err := LoadBPF()
@@ -206,7 +206,7 @@ func TestExtend(t *testing.T) {
 		t.Fatalf("with freplace benign UDP: got %d, want XDP_PASS (2)", ret)
 	}
 
-	// Phase 3: close freplace link; UDP "stat" reverts to XDP_PASS.
+	// Close freplace link; UDP "stat" reverts to XDP_PASS.
 	if err := freplaceLink.Close(); err != nil {
 		t.Fatalf("freplaceLink.Close(): %v", err)
 	}
@@ -218,7 +218,7 @@ func TestExtend(t *testing.T) {
 		t.Fatalf("after revert UDP stat: got %d, want XDP_PASS (2)", ret)
 	}
 
-	// Phase 4: verify fmod_ret/security_socket_create returns EPERM for SOCK_DGRAM on test PID.
+	// Verify fmod_ret/security_socket_create returns EPERM for SOCK_DGRAM on test PID.
 	if kernelHasSecuritySocketCreate() {
 		fullSpec, err := LoadBPF()
 		if err != nil {

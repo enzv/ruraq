@@ -98,7 +98,7 @@ func TestSteer(t *testing.T) {
 		// IPv4 packet carrying 12 bytes of IP options (IHL = 8 -> 32-byte IP header).
 		pkt := buildIPv4WithOptionsPacket(12, unix.IPPROTO_TCP, 45000, targetPort)
 
-		// 1. Token bucket allows burst of 2 packets, then drops without tripping breaker yet.
+		// Token bucket allows burst of 2 packets, then drops without tripping breaker yet.
 		for i := range 2 {
 			if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Pass {
 				t.Fatalf("burst packet %d = %v, want Pass", i, got)
@@ -111,7 +111,7 @@ func TestSteer(t *testing.T) {
 			t.Fatalf("steerFlags before trip = %#x, want 0", got)
 		}
 
-		// 2. Continue dropping until circuitTripThreshold trips the circuit breaker
+		// Continue dropping until circuitTripThreshold trips the circuit breaker
 		// and transitions steerFlags atomically via CompareAndSwap.
 		for i := uint64(1); i < circuitTripThreshold; i++ {
 			if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
@@ -127,7 +127,7 @@ func TestSteer(t *testing.T) {
 			t.Fatalf("steerFlags after Netfilter trip = %#x, want %#x", got, wantNFMask)
 		}
 
-		// 3. Even if tokens are replenished while tripped, breaker keeps dropping,
+		// Even if tokens are replenished while tripped, breaker keeps dropping,
 		// and a concurrent SkLookup drop atomically adds flagHookLookup via CompareAndSwap.
 		st.Tokens = 2
 		if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Drop {
@@ -141,7 +141,7 @@ func TestSteer(t *testing.T) {
 			t.Fatalf("steerFlags after SkLookup drop = %#x, want %#x", got, wantBothMask)
 		}
 
-		// 4. Advance logical clock past cooldown -> breaker closes and refills,
+		// Advance logical clock past cooldown -> breaker closes and refills,
 		// and clearBreakerOpen clears active bits via And while retaining flagAlertArmed.
 		clockEpoch[0] = clockEpoch[0].Add(-6 * time.Second)
 		if got := FilterNetfilter(&ruraq.Netfilter{Data: pkt}); got != ruraq.Pass {
@@ -154,7 +154,7 @@ func TestSteer(t *testing.T) {
 			t.Fatalf("steerFlags after recovery = %#x, want %#x (alert preserved)", got, flagAlertArmed)
 		}
 
-		// 5. Direct unit validation of lock-free CompareAndSwap and And transitions.
+		// Direct unit validation of lock-free CompareAndSwap and And transitions.
 		steerFlags.Store(0)
 		if !markBreakerOpen(flagHookNF) {
 			t.Fatal("first markBreakerOpen(flagHookNF) = false, want true (claimed 0->1)")
@@ -181,7 +181,7 @@ func TestSteer(t *testing.T) {
 			t.Fatalf("steerFlags after alert clear = %#x, want 0", got)
 		}
 
-		// 6. Malformed IPv4 IHL (< 5) is dropped; unconfigured port passes.
+		// Malformed IPv4 IHL (< 5) is dropped; unconfigured port passes.
 		badIHL := make([]byte, 24)
 		badIHL[0] = 0x43 // IPv4, IHL=3 (<5)
 		badIHL[9] = unix.IPPROTO_TCP

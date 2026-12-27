@@ -13,8 +13,4 @@
 // bounded concurrency primitives, defer/recover unwinding, structured log/slog
 // record encoding, and software floating point, followed by verifier-safe
 // peephole superoptimization over emitted instruction blocks.
-//
-// Package boundary: internal/bpf lowers validated MIR using ISA, checker,
-// loader, and object layout definitions, and does not import go/ssa or
-// go/packages.
 package bpf

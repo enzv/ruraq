@@ -1060,7 +1060,7 @@ func TestSuperopt2000InstructionBasicBlockStress(t *testing.T) {
 		t.Fatalf("isa.Interpret(orig) error = %v", err)
 	}
 
-	// 1. recomposeBlockDAG on 2,000-instruction block.
+	// RecomposeBlockDAG on 2,000-instruction block.
 	startDAG := time.Now()
 	recomposedDAG := recomposeBlockDAG(body)
 	dagElapsed := time.Since(startDAG)
@@ -1080,7 +1080,7 @@ func TestSuperopt2000InstructionBasicBlockStress(t *testing.T) {
 		t.Fatalf("recomposeBlockDAG R0 = %d, want %d", dagState.Regs[asm.R0], wantState.Regs[asm.R0])
 	}
 
-	// 2. recomposeSlices on 2,000 instructions partitioned across 6 slices.
+	// RecomposeSlices on 2,000 instructions partitioned across 6 slices.
 	slices := make([]superoptSlice, len(regs))
 	for i := range slices {
 		slices[i].destID = uint32(i)
@@ -1109,7 +1109,7 @@ func TestSuperopt2000InstructionBasicBlockStress(t *testing.T) {
 		t.Fatalf("recomposeSlices R0 = %d, want %d", sliceState.Regs[asm.R0], wantState.Regs[asm.R0])
 	}
 
-	// 3. Full Superoptimize pass on the 2,000-instruction basic block.
+	// Full Superoptimize pass on the 2,000-instruction basic block.
 	startOpt := time.Now()
 	opt, err := Superoptimize(prog, 16, false, ebpf.XDP, isa.ForKernel(6, 6))
 	optElapsed := time.Since(startOpt)

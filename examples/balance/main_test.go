@@ -69,7 +69,7 @@ func TestLoadSpec(t *testing.T) {
 
 func TestBalance(t *testing.T) {
 	t.Run("go", func(t *testing.T) {
-		// 1. Maglev distribution uniformity and minimal disruption on backend removal.
+		// Maglev distribution uniformity and minimal disruption on backend removal.
 		four := []string{"10.10.0.1", "10.10.0.2", "10.10.0.3", "10.10.0.4"}
 		t4 := buildMaglevTable(four, maglevTableSize)
 		counts := make([]int, len(four))
@@ -95,7 +95,7 @@ func TestBalance(t *testing.T) {
 			t.Fatalf("Maglev preserved only %d/%d slots after removing 1 backend", preserved, maglevTableSize)
 		}
 
-		// 2. IPIP outer header construction and RFC 1071 checksum validation.
+		// IPIP outer header construction and RFC 1071 checksum validation.
 		outer := buildOuterIPIPHeader([4]byte{10, 0, 0, 254}, [4]byte{10, 10, 0, 2}, 50)
 		if outer[0] != 0x45 || outer[8] != 64 || outer[9] != unix.IPPROTO_IPIP {
 			t.Fatalf("unexpected outer header fields: verIHL=%#x ttl=%d proto=%d", outer[0], outer[8], outer[9])
@@ -107,7 +107,7 @@ func TestBalance(t *testing.T) {
 			t.Fatalf("RFC 1071 ones-complement sum = %#04x, want 0xffff", sum)
 		}
 
-		// 3. Native Balance short frame & ACL drop paths.
+		// Native Balance short frame & ACL drop paths.
 		if got := Balance(&ruraq.XDP{Data: make([]byte, 14)}); got != ruraq.Pass {
 			t.Fatalf("Balance(short) = %v, want Pass", got)
 		}
@@ -161,7 +161,7 @@ func TestBalance(t *testing.T) {
 		t.Fatalf("AclPrefixes.Put(): %v", err)
 	}
 
-	// 1. Denied source prefix must drop.
+	// Denied source prefix must drop.
 	dropFrame := buildTCPVIPFrame([4]byte{192, 0, 2, 10}, vip, 54321, 443, 0x02)
 	ret, _, err := objs.Balance.Test(dropFrame)
 	if err != nil {
@@ -171,7 +171,7 @@ func TestBalance(t *testing.T) {
 		t.Fatalf("Balance(denied CIDR) = %d, want XDP_DROP (1)", ret)
 	}
 
-	// 2. TCP SYN to VIP must be IPIP-encapsulated and returned with XDP_TX (3).
+	// TCP SYN to VIP must be IPIP-encapsulated and returned with XDP_TX (3).
 	in := buildTCPVIPFrame([4]byte{198, 51, 100, 7}, vip, 54321, 443, 0x02)
 	ret, out, err := objs.Balance.Test(in)
 	if err != nil {

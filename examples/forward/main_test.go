@@ -108,7 +108,7 @@ func TestForward(t *testing.T) {
 		localSeg := [16]byte{0xfc, 0x00, 0x00, 0x00, 0x01, 0x00}
 		foreignSeg := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01}
 
-		// 1. Seg6Gate: valid active uSID passes; foreign uSID, bad RoutingType, or SegmentsLeft > LastEntry drops.
+		// Seg6Gate: valid active uSID passes; foreign uSID, bad RoutingType, or SegmentsLeft > LastEntry drops.
 		validSRv6 := buildSRv6Packet(ipv6NextRoute, srhRoutingType, 1, 1, [][16]byte{foreignSeg, localSeg})
 		if got := Seg6Gate(&ruraq.LWT{Data: validSRv6}); got != ruraq.Pass {
 			t.Fatalf("Seg6Gate(valid uSID) = %v, want Pass", got)
@@ -126,7 +126,7 @@ func TestForward(t *testing.T) {
 			t.Fatalf("Seg6Gate(routingType=2) = %v, want Drop", got)
 		}
 
-		// 2. TunnelIn: RFC 2827 anti-spoofing and length checks.
+		// TunnelIn: RFC 2827 anti-spoofing and length checks.
 		validV4 := buildIPv4Packet(5, 28, [4]byte{198, 51, 100, 42}, 8)
 		if got := TunnelIn(&ruraq.LWT{Data: validV4}); got != ruraq.Pass {
 			t.Fatalf("TunnelIn(valid) = %v, want Pass", got)
@@ -142,7 +142,7 @@ func TestForward(t *testing.T) {
 			t.Fatalf("TunnelIn(truncated TotalLen) = %v, want Drop", got)
 		}
 
-		// 3. SelectSocket: QUIC UDP datagram length window.
+		// SelectSocket: QUIC UDP datagram length window.
 		validQUIC := wrapUDP(buildQUICShortPayload(quicShortMinBytes + 8))
 		if !SelectSocket(&ruraq.ReusePort{Data: validQUIC}) {
 			t.Fatal("SelectSocket(valid QUIC datagram) = false, want true")
@@ -187,7 +187,7 @@ func TestForward(t *testing.T) {
 	localSeg := [16]byte{0xfc, 0x00, 0x00, 0x00, 0x01, 0x00}
 	foreignSeg := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01}
 
-	// 1. lwt_seg6local: verified by the kernel on load; run BPF_PROG_TEST_RUN if supported.
+	// Lwt_seg6local: verified by the kernel on load; run BPF_PROG_TEST_RUN if supported.
 	seg6Tested := false
 	ret, _, err := objs.Seg6Gate.Test(buildSRv6Packet(ipv6NextRoute, srhRoutingType, 0, 0, [][16]byte{localSeg}))
 	if err == nil {
@@ -206,7 +206,7 @@ func TestForward(t *testing.T) {
 		t.Fatalf("Seg6Gate.Test(valid): %v", err)
 	}
 
-	// 2. lwt_in: valid IPv4 frame passes; spoofed loopback source drops.
+	// Lwt_in: valid IPv4 frame passes; spoofed loopback source drops.
 	ret, _, err = objs.TunnelIn.Test(buildLWTInFrame(buildIPv4Packet(5, 28, [4]byte{198, 51, 100, 42}, 8)))
 	if err != nil {
 		t.Fatalf("TunnelIn.Test(valid): %v", err)
@@ -222,7 +222,7 @@ func TestForward(t *testing.T) {
 		t.Fatalf("TunnelIn(spoof) = %d, want BPF_DROP (%d)", ret, unix.BPF_DROP)
 	}
 
-	// 3. sk_reuseport: attach to a real SO_REUSEPORT UDP socket and send valid + undersized datagrams.
+	// Sk_reuseport: attach to a real SO_REUSEPORT UDP socket and send valid + undersized datagrams.
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
 	if err != nil {
 		t.Fatalf("unix.Socket: %v", err)

@@ -498,7 +498,7 @@ func buildMinimalBPFELF(t *testing.T, progName string, insns asm.Instructions) [
 }
 
 func TestInterpretObjectExtendedStackRegPairAndIterNum(t *testing.T) {
-	// 1. Extended stack (2048 bytes) + R0:R2 16-byte return pair.
+	// Extended stack (2048 bytes) + R0:R2 16-byte return pair.
 	stackPairInsns := asm.Instructions{
 		asm.Mov.Imm(asm.R3, 0x1234),
 		asm.StoreMem(asm.R10, -1024, asm.R3, asm.DWord),
@@ -525,7 +525,7 @@ func TestInterpretObjectExtendedStackRegPairAndIterNum(t *testing.T) {
 		t.Fatalf("InterpretObject(2048, R0:R2) = (%#x, %#x), want (0x1234, 0x5678)", retLo, ctx.RetHigh)
 	}
 
-	// 2. bpf_iter_num_{new,next,destroy} summing [1, 6) = 15.
+	// Bpf_iter_num_{new,next,destroy} summing [1, 6) = 15.
 	kfuncOp := asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call)
 	iterNew := asm.Instruction{OpCode: kfuncOp, Src: asm.PseudoKfuncCall}.WithReference("bpf_iter_num_new")
 	iterNext := asm.Instruction{OpCode: kfuncOp, Src: asm.PseudoKfuncCall}.WithReference("bpf_iter_num_next")

@@ -102,7 +102,7 @@ func TestLoadSpec(t *testing.T) {
 
 func TestIsolate(t *testing.T) {
 	t.Run("go", func(t *testing.T) {
-		// 1. Device policy: reject dangerous minors and allow safe pseudo-devices.
+		// Device policy: reject dangerous minors and allow safe pseudo-devices.
 		for _, minor := range []uint32{1, 2, 4, 11, 229} {
 			if isDeviceAllowed(minor) {
 				t.Fatalf("isDeviceAllowed(%d) = true, want false", minor)
@@ -117,12 +117,12 @@ func TestIsolate(t *testing.T) {
 			t.Fatal("GuardDevice(zero) = false, want true")
 		}
 
-		// 2. Sysctl policy: offset 0 allowed.
+		// Sysctl policy: offset 0 allowed.
 		if !GuardSysctl(&ruraq.Sysctl{}) {
 			t.Fatal("GuardSysctl(offset 0) = false, want true")
 		}
 
-		// 3. SockOpt policy: deny privileged socket options and clamp SO_SNDBUF.
+		// SockOpt policy: deny privileged socket options and clamp SO_SNDBUF.
 		if !isSockOptDenied(unix.SOL_SOCKET, unix.SO_MARK) {
 			t.Fatal("SO_MARK should be denied")
 		}
@@ -145,7 +145,7 @@ func TestIsolate(t *testing.T) {
 			t.Fatal("GuardSockOpt(zero) = false, want true")
 		}
 
-		// 4. ECN detection and CgroupSKB shaping / ingress gating.
+		// ECN detection and CgroupSKB shaping / ingress gating.
 		v4NoECN := buildIPv4Packet(0)
 		if hasECNHeader(v4NoECN[0], v4NoECN[1]) {
 			t.Fatal("IPv4 non-ECN reported as ECN-capable")
@@ -225,7 +225,7 @@ func TestIsolate(t *testing.T) {
 		return total
 	}
 
-	// 1. Verify GuardIngress allow vs deny via BPF_PROG_TEST_RUN.
+	// Verify GuardIngress allow vs deny via BPF_PROG_TEST_RUN.
 	// BPF_PROG_TEST_RUN on cgroup_skb strips the 14-byte Ethernet header via
 	// eth_type_trans before invoking the program on the L3 IP packet.
 	ecnFrame := make([]byte, 14+64)
@@ -255,7 +255,7 @@ func TestIsolate(t *testing.T) {
 		t.Fatalf("IsolateConfig.Put(reset): %v", err)
 	}
 
-	// 2. Attach all 5 hooks to a temp cgroup v2 leaf; verify SO_MARK EPERM,
+	// Attach all 5 hooks to a temp cgroup v2 leaf; verify SO_MARK EPERM,
 	// SO_SNDBUF clamp, and live ShapeEgress pass -> ECN congestion -> EPERM drop.
 	cgroupPath := mountTestCgroup(t)
 	for _, att := range []struct {
@@ -358,7 +358,7 @@ func TestIsolate(t *testing.T) {
 		t.Fatalf("hookCounters[egressDrop] = %d, want >= 1", got)
 	}
 
-	// 3. Verify ShapeEgress pass and drop verdicts via BPF_PROG_TEST_RUN.
+	// Verify ShapeEgress pass and drop verdicts via BPF_PROG_TEST_RUN.
 	cfg.SoftLimitBytes = 300
 	cfg.HardLimitBytes = 380
 	if err := objs.IsolateConfig.Put(uint32(0), cfg); err != nil {

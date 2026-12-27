@@ -3179,7 +3179,7 @@ func (p *persistentPlanner) planStackOpsIR(module *ModuleIR) error {
 				if inst == nil || p.OmittedIR[inst] {
 					continue
 				}
-				// 1. Push: *s = append(*s, v)
+				// Push: *s = append(*s, v)
 				if inst.Operation == IROpStore && len(inst.Args) == 2 {
 					g := stackGlobalOf(inst.Args[0])
 					if g == nil {
@@ -3205,7 +3205,7 @@ func (p *persistentPlanner) planStackOpsIR(module *ModuleIR) error {
 					}
 					continue
 				}
-				// 2. Pop / Peek: if len(s) > 0 { v := s[len(s)-1]; [s = s[:len(s)-1]] }
+				// Pop / Peek: if len(s) > 0 { v := s[len(s)-1]; [s = s[:len(s)-1]] }
 				if inst.Operation == IROpIf && len(inst.Args) == 1 && len(inst.Targets) == 2 {
 					g, condInstrs := matchStackLenPositiveIR(fn, inst.Args[0], stackGlobalOf)
 					if g == nil {

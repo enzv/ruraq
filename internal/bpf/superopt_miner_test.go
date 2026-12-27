@@ -547,8 +547,8 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 }
 
 // verifySynthesizedCandidate runs the two-layer verification gate:
-// 1. 64-vector interpretBPF equivalence on all outMask registers.
-// 2. K2 safety verification via analyzeAndVerifyInstructionsWithInit.
+// 64-vector interpretBPF equivalence on all outMask registers.
+// K2 safety verification via analyzeAndVerifyInstructionsWithInit.
 func verifySynthesizedCandidate(orig, cand asm.Instructions, regs []asm.Register, outMask uint16, safetySeeds *[]bpfVMState) bool {
 	if safetySeeds != nil {
 		for _, seed := range *safetySeeds {

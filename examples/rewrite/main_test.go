@@ -184,7 +184,7 @@ func TestRewrite(t *testing.T) {
 		rrCounter[0] = 0
 		bindAllowlist = map[uint16]uint8{443: 1}
 
-		// 1. Round-robin across Blue generation replicas on Connect4 and SendMsg4.
+		// Round-robin across Blue generation replicas on Connect4 and SendMsg4.
 		var sa ruraq.SockAddr
 		_ = sa.SetAddrPort(vip)
 		if !Connect4(&sa) || sa.AddrPort() != blue0 {
@@ -195,14 +195,14 @@ func TestRewrite(t *testing.T) {
 			t.Fatalf("SendMsg4(blue slot 1) = %v, want %v", sa.AddrPort(), blue1)
 		}
 
-		// 2. Atomic flip to Green generation.
+		// Atomic flip to Green generation.
 		activeGen[0] = 1
 		_ = sa.SetAddrPort(vip)
 		if !Connect4(&sa) || sa.AddrPort() != green0 {
 			t.Fatalf("Connect4(green) = %v, want %v", sa.AddrPort(), green0)
 		}
 
-		// 3. Bind4 allows privileged allowlisted port without modifying address.
+		// Bind4 allows privileged allowlisted port without modifying address.
 		bindEP := netip.MustParseAddrPort("127.0.0.1:443")
 		_ = sa.SetAddrPort(bindEP)
 		if !Bind4(&sa) || sa.AddrPort() != bindEP {

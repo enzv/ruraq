@@ -3524,7 +3524,7 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 	origHostBTF := mir.HostKernelBTFPath
 	t.Cleanup(func() { mir.HostKernelBTFPath = origHostBTF })
 
-	// 1. Non-BTF program must compile lazily even when default BTF is missing or corrupt.
+	// Non-BTF program must compile lazily even when default BTF is missing or corrupt.
 	for _, path := range []string{missingPath, corruptPath} {
 		mir.HostKernelBTFPath = path
 		if _, err := CompilePackageELFs(xdpDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err != nil {
@@ -3532,27 +3532,27 @@ func TestDefaultKernelBTFLazyAndOverride(t *testing.T) {
 		}
 	}
 
-	// 2. BTF-dependent program with missing default BTF produces actionable diagnostic.
+	// BTF-dependent program with missing default BTF produces actionable diagnostic.
 	mir.HostKernelBTFPath = missingPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err == nil ||
 		!strings.Contains(err.Error(), "default kernel BTF") || !strings.Contains(err.Error(), "-kernel-btf") {
 		t.Fatalf("fentry with missing default BTF = %v, want actionable diagnostic", err)
 	}
 
-	// 3. BTF-dependent program with corrupt default BTF produces load diagnostic.
+	// BTF-dependent program with corrupt default BTF produces load diagnostic.
 	mir.HostKernelBTFPath = corruptPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err == nil ||
 		!strings.Contains(err.Error(), "load kernel BTF") {
 		t.Fatalf("fentry with corrupt default BTF = %v, want load diagnostic", err)
 	}
 
-	// 4. BTF-dependent program succeeds with valid default BTF and no explicit -kernel-btf.
+	// BTF-dependent program succeeds with valid default BTF and no explicit -kernel-btf.
 	mir.HostKernelBTFPath = goodPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true}); err != nil {
 		t.Fatalf("fentry with valid default BTF = %v, want nil", err)
 	}
 
-	// 5. Explicit KernelBTF override takes precedence over an incompatible default BTF.
+	// Explicit KernelBTF override takes precedence over an incompatible default BTF.
 	mir.HostKernelBTFPath = badProtoPath
 	if _, err := CompilePackageELFs(fentryDir, []string{"."}, "", &Options{License: "GPL", EnableBTF: true, KernelBTF: goodBTF}); err != nil {
 		t.Fatalf("fentry with explicit KernelBTF override = %v, want nil", err)
@@ -9056,7 +9056,7 @@ func TestRodataBuilderDedupAlignAndEmpty(t *testing.T) {
 }
 
 func TestRodataELFProperties(t *testing.T) {
-	// 1. Deduplication & instruction budget: 4 lookups into 256-byte pop8tab -> 256-byte .rodata, < 250 insns.
+	// Deduplication & instruction budget: 4 lookups into 256-byte pop8tab -> 256-byte .rodata, < 250 insns.
 	obj, err := testCompileObject("testdata/stdlib.go", "StdlibBitsOnesCount32", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile StdlibBitsOnesCount32: %v", err)
@@ -9073,7 +9073,7 @@ func TestRodataELFProperties(t *testing.T) {
 		t.Fatalf("StdlibBitsOnesCount32 program.insns = %d, want < 250", insns)
 	}
 
-	// 2. Alignment: 17-byte string + [64]uint32 -> array at offset 20 and emits LDXW.
+	// Alignment: 17-byte string + [64]uint32 -> array at offset 20 and emits LDXW.
 	alignObj, err := testCompileObject("testdata/stdlib.go", "RodataStringAndUint32Array", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataStringAndUint32Array: %v", err)
@@ -9099,7 +9099,7 @@ func TestRodataELFProperties(t *testing.T) {
 		t.Fatalf("RodataStringAndUint32Array foundOffset20=%v foundLDXW=%v, want both true", foundOffset20, foundLDXW)
 	}
 
-	// 3. Constant-index folding: constStr[5] folds to immediate with no .rodata map.
+	// Constant-index folding: constStr[5] folds to immediate with no .rodata map.
 	foldObj, err := testCompileObject("testdata/stdlib.go", "RodataConstIndexFold", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataConstIndexFold: %v", err)
@@ -9112,7 +9112,7 @@ func TestRodataELFProperties(t *testing.T) {
 		t.Fatalf("RodataConstIndexFold emitted unexpected .rodata map")
 	}
 
-	// 4. Mutability guard: written package-level [32]uint32 stays in .data, not .rodata.
+	// Mutability guard: written package-level [32]uint32 stays in .data, not .rodata.
 	mutObj, err := testCompileObject("testdata/stdlib.go", "RodataMutableArrayNotFrozen", ebpf.XDP, &Options{License: "GPL"})
 	if err != nil {
 		t.Fatalf("compile RodataMutableArrayNotFrozen: %v", err)
@@ -18857,7 +18857,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 			continue
 		}
 		if st, ok := named.Underlying().(*types.Struct); ok {
-			// 1. No exported fields promoted from unexported embedded structs.
+			// No exported fields promoted from unexported embedded structs.
 			for field := range st.Fields() {
 				if field.Embedded() && !field.Exported() {
 					if embStruct, ok := field.Type().Underlying().(*types.Struct); ok {
@@ -18868,14 +18868,14 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 						}
 					}
 				}
-				// 2. Opaque kernel handles must expose zero exported fields.
+				// Opaque kernel handles must expose zero exported fields.
 				if opaqueTypes[name] && field.Exported() {
 					t.Errorf("opaque handle %s exposes exported field %s", name, field.Name())
 				}
 			}
 		}
 
-		// 3. No retired methods on any exported type (value or pointer method set).
+		// No retired methods on any exported type (value or pointer method set).
 		mset := types.NewMethodSet(types.NewPointer(named))
 		for sel := range mset.Methods() {
 			mname := sel.Obj().Name()
@@ -18884,7 +18884,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 			}
 		}
 
-		// 4. Zero-method handle/context types.
+		// Zero-method handle/context types.
 		if zeroMethodTypes[name] && mset.Len() != 0 {
 			var methods []string
 			for sel := range mset.Methods() {
@@ -18894,7 +18894,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		}
 	}
 
-	// 5. XDP, Netfilter, and BinaryParameters must satisfy io.ReaderAt.
+	// XDP, Netfilter, and BinaryParameters must satisfy io.ReaderAt.
 	for _, name := range []string{"XDP", "Netfilter", "BinaryParameters"} {
 		obj := scope.Lookup(name)
 		if obj == nil {
@@ -18906,7 +18906,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		}
 	}
 
-	// 6. CurrentTask() *Task must be exported at package level.
+	// CurrentTask() *Task must be exported at package level.
 	ct := scope.Lookup("CurrentTask")
 	if ct == nil {
 		t.Errorf("missing exported function CurrentTask() *Task")
@@ -18920,7 +18920,7 @@ func TestPublicAPISurfaceInvariants(t *testing.T) {
 		}
 	}
 
-	// 7. AST invariants across root non-test *.go files.
+	// AST invariants across root non-test *.go files.
 	rootEntries, err := os.ReadDir("..")
 	if err != nil {
 		t.Fatalf("os.ReadDir(..): %v", err)
@@ -19709,7 +19709,7 @@ func readTestdataCase(t testing.TB, archiveName, fileName string) string {
 
 func TestPortableHelperAndKsymBaseline(t *testing.T) {
 	t.Parallel()
-	// 1. Verify iter/tcp, iter/udp, iter/unix contracts exist in mir.ContractSpecs.
+	// Verify iter/tcp, iter/udp, iter/unix contracts exist in mir.ContractSpecs.
 	for _, sec := range []string{"iter/tcp", "iter/udp", "iter/unix"} {
 		spec, ok := mir.LookupContractBySection(sec)
 		if !ok {
@@ -19720,7 +19720,7 @@ func TestPortableHelperAndKsymBaseline(t *testing.T) {
 		}
 	}
 
-	// 2. Compile the portable baseline fixture via in-memory overlay.
+	// Compile the portable baseline fixture via in-memory overlay.
 	dir, ov := overlaySinglePackageCase(t, "portable", map[string]string{
 		"portable.go": readTestdataCase(t, "packages", "portable/portable.go"),
 	})
@@ -19738,7 +19738,7 @@ func TestPortableHelperAndKsymBaseline(t *testing.T) {
 	}
 	elfBytes := pkgs[0].Objects[0].Object
 
-	// 3. Verify ELF .symtab has STB_WEAK optional_kernel_flag and .BTF has .ksyms ExternVar.
+	// Verify ELF .symtab has STB_WEAK optional_kernel_flag and .BTF has .ksyms ExternVar.
 	ef, err := elf.NewFile(bytes.NewReader(elfBytes))
 	if err != nil {
 		t.Fatalf("elf.NewFile: %v", err)
@@ -19761,7 +19761,7 @@ func TestPortableHelperAndKsymBaseline(t *testing.T) {
 		t.Fatalf("optional_kernel_flag missing from ELF .symtab")
 	}
 
-	// 4. Verify Cilium CollectionSpec loads cleanly and maps/helpers are emitted.
+	// Verify Cilium CollectionSpec loads cleanly and maps/helpers are emitted.
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(elfBytes))
 	if err != nil {
 		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
@@ -19801,7 +19801,7 @@ func TestPortableHelperAndKsymBaseline(t *testing.T) {
 	wantHelper("SKRedirectUnix", asm.FnSkRedirectMap)
 	wantHelper("TraceCharPrint", asm.FnTracePrintk)
 
-	// 5. Verify .BTF contains .ksyms Datasec with ExternVar optional_kernel_flag.
+	// Verify .BTF contains .ksyms Datasec with ExternVar optional_kernel_flag.
 	btfSec := ef.Section(".BTF")
 	if btfSec == nil {
 		t.Fatalf("missing .BTF section")
@@ -19828,7 +19828,7 @@ func TestPortableHelperAndKsymBaseline(t *testing.T) {
 		t.Fatalf(".ksyms Datasec missing ExternVar optional_kernel_flag")
 	}
 
-	// 6. Verify VMContext simulates AttachCookie in InterpretObject.
+	// Verify VMContext simulates AttachCookie in InterpretObject.
 	cookieOut, err := isa.InterpretObject(elfBytes, "PerfEventCookie", &isa.VMContext{
 		AttachCookie: 0xdeadbeef,
 		Maps: map[string]*isa.VMMap{
@@ -19840,7 +19840,7 @@ func TestPortableHelperAndKsymBaseline(t *testing.T) {
 	}
 	_ = cookieOut
 
-	// 7. Negative and edge cases.
+	// Negative and edge cases.
 	for _, tc := range []struct {
 		file string
 		want string
@@ -19982,7 +19982,7 @@ func TestCompileUserRingBufDrain(t *testing.T) {
 func TestTAITimeVprintkFlowDissectorAndKfuncCatalog(t *testing.T) {
 	capBTF := syntheticLoopAndRingBufBTFSpec(t)
 
-	// 1. TAITime + bpf_trace_vprintk (>3 integer args) compile when target supports bpf_loop/vprintk.
+	// TAITime + bpf_trace_vprintk (>3 integer args) compile when target supports bpf_loop/vprintk.
 	elfBytes, err := testCompileObject("testdata/tracing.go", "TraceTAITimeAndVprintk", ebpf.XDP, &Options{
 		License:   "GPL",
 		EnableBTF: true,
@@ -20017,7 +20017,7 @@ func TestTAITimeVprintkFlowDissectorAndKfuncCatalog(t *testing.T) {
 		t.Fatalf("default portable target err = %v, want at most three integer arguments", err)
 	}
 
-	// 2. Flow dissector Continue verdict ABI lowering (BPF_FLOW_DISSECTOR_CONTINUE = 129).
+	// Flow dissector Continue verdict ABI lowering (BPF_FLOW_DISSECTOR_CONTINUE = 129).
 	fdSpec, ok := mir.LookupContractBySection("flow_dissector")
 	if !ok {
 		t.Fatal("missing flow_dissector contract")
@@ -20036,7 +20036,7 @@ func TestTAITimeVprintkFlowDissectorAndKfuncCatalog(t *testing.T) {
 		}
 	}
 
-	// 3. Security and conntrack/syncookie kfunc catalog coverage.
+	// Security and conntrack/syncookie kfunc catalog coverage.
 	for _, kfunc := range []string{
 		"bpf_lookup_user_key", "bpf_lookup_system_key", "bpf_key_put", "bpf_verify_pkcs7_signature",
 		"bpf_tcp_raw_gen_syncookie_ipv4", "bpf_tcp_raw_check_syncookie_ipv4",

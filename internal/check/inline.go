@@ -2347,7 +2347,7 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 			}
 		}
 
-		// Step 1: count call sites and build deterministic adjacency list.
+		// Count call sites and build deterministic adjacency list.
 		callSiteCount := make(map[*mir.Func]int, len(module.Functions))
 		adj := make([][]int, len(module.Functions))
 		for i, fn := range module.Functions {

@@ -1294,7 +1294,7 @@ func TestDiscoverAndLoadClosurePackages(t *testing.T) {
 
 	cache := NewPackageCache("ruraq.dev")
 
-	// Phase 1: lightweight discovery without NeedDeps or NeedExportFile.
+	// Lightweight discovery without NeedDeps or NeedExportFile.
 	discovered, err := cache.DiscoverPackages(dir, []string{"./..."}, nil, overlay)
 	if err != nil {
 		t.Fatalf("DiscoverPackages failed: %v", err)
@@ -1329,7 +1329,7 @@ func TestDiscoverAndLoadClosurePackages(t *testing.T) {
 		t.Errorf("pkga missing expected dep import: imports=%v", pkgADisc.Imports)
 	}
 
-	// Phase 2: closure load with NeedDeps + NeedExportFile, without typechecking.
+	// Closure load with NeedDeps + NeedExportFile, without typechecking.
 	closure, err := cache.LoadClosurePackages(dir, []string{"./pkga", "./pkgb"}, nil, overlay)
 	if err != nil {
 		t.Fatalf("LoadClosurePackages failed: %v", err)

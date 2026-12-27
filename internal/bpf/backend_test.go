@@ -684,7 +684,7 @@ func TestRegPairRet16AndValueStructABI(t *testing.T) {
 	}, nil)
 	target74 := &isa.Target{HasRegPairRet16: true}
 
-	// 1. ABI planning: 16B struct-by-value + R0:R2 return, (uint64, error), string.
+	// ABI planning: 16B struct-by-value + R0:R2 return, (uint64, error), string.
 	pairSig := types.NewSignatureType(nil, nil, nil,
 		types.NewTuple(types.NewParam(token.NoPos, nil, "p", pair16)),
 		types.NewTuple(types.NewParam(token.NoPos, nil, "", pair16)),
@@ -733,7 +733,7 @@ func TestRegPairRet16AndValueStructABI(t *testing.T) {
 		t.Fatalf("legacy string return layout = %+v, want FrameABI without RegPair16", strLegacy)
 	}
 
-	// 2. End-to-end BPF lowering of func(p Pair16) Pair16 in R1:R2 -> R0:R2.
+	// End-to-end BPF lowering of func(p Pair16) Pair16 in R1:R2 -> R0:R2.
 	tb := newTestIRFunc("echoPair16",
 		[]*types.Var{types.NewParam(token.NoPos, nil, "p", pair16)},
 		[]*types.Var{types.NewParam(token.NoPos, nil, "", pair16)})
@@ -777,7 +777,7 @@ func TestRegPairRet16AndValueStructABI(t *testing.T) {
 		t.Fatalf("echoPair16 Exit did not keep R2 live; pre-exit attr=%+v\n%s", attrs[len(attrs)-2], insns)
 	}
 
-	// 3. End-to-end BPF lowering of func(x uint64) (uint64, error) returning in R0:R2.
+	// End-to-end BPF lowering of func(x uint64) (uint64, error) returning in R0:R2.
 	tbErr := newTestIRFunc("retErrPair",
 		[]*types.Var{types.NewParam(token.NoPos, nil, "x", u64)},
 		[]*types.Var{

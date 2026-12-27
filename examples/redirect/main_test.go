@@ -130,7 +130,7 @@ func TestRedirect(t *testing.T) {
 		meshStats = [4]uint64{}
 		localSockets = [sockMapSlots]net.Conn{}
 
-		// 1. FilterIngress: blocked port drops, malformed mesh packet drops, valid mesh redirects, normal passes.
+		// FilterIngress: blocked port drops, malformed mesh packet drops, valid mesh redirects, normal passes.
 		if got := FilterIngress(&ruraq.TC{Data: buildIPv4TCPFrame(8080, 40, 0)}); got != ruraq.Drop {
 			t.Fatalf("FilterIngress(blocked 8080) = %v, want Drop", got)
 		}
@@ -144,7 +144,7 @@ func TestRedirect(t *testing.T) {
 			t.Fatalf("FilterIngress(allowed 443) = %v, want Pass", got)
 		}
 
-		// 2. RedirectMessage: valid framed message redirects to TargetSlot; undersized or missing slot drops.
+		// RedirectMessage: valid framed message redirects to TargetSlot; undersized or missing slot drops.
 		p1, p2 := net.Pipe()
 		defer func() { _ = p1.Close(); _ = p2.Close() }()
 		localSockets[1] = p1

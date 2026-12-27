@@ -309,7 +309,7 @@ func TestResolveCallTargetEnvTelemetry(t *testing.T) {
 		"crypto/internal/fips140",
 	}
 
-	// 1. Arbitrary private void and bool functions in all 5 packages resolve to
+	// Arbitrary private void and bool functions in all 5 packages resolve to
 	// CallResolveMandatoryBoundary + ExactContractEnvTelemetry, even when hasBody=true.
 	for _, pkgPath := range telemetryPkgs {
 		if !mir.IsEnvTelemetryPackage(pkgPath) {
@@ -340,7 +340,7 @@ func TestResolveCallTargetEnvTelemetry(t *testing.T) {
 		}
 	}
 
-	// 2. internal/godebug functions and methods returning string or *godebug.Setting.
+	// Internal/godebug functions and methods returning string or *godebug.Setting.
 	settingRecv := types.NewParam(token.NoPos, godebugPkg, "s", settingPtr)
 	for _, tc := range []struct {
 		name string
@@ -361,7 +361,7 @@ func TestResolveCallTargetEnvTelemetry(t *testing.T) {
 		}
 	}
 
-	// 3. Bodyless functions in the 5 packages returning data fail closed to
+	// Bodyless functions in the 5 packages returning data fail closed to
 	// CallResolveUnavailableExternal (and never match ExactContractEnvTelemetry).
 	for _, pkgPath := range telemetryPkgs {
 		for _, tc := range []struct {
@@ -408,7 +408,7 @@ func TestResolveCallTargetEnvTelemetry(t *testing.T) {
 		t.Fatalf("ResolveCallTarget(crypto/internal/fips140.Version, hasBody=false) = %+v, want UnavailableExternal", res)
 	}
 
-	// 4. Subpackages are explicitly excluded from IsEnvTelemetryPackage (no prefix matching).
+	// Subpackages are explicitly excluded from IsEnvTelemetryPackage (no prefix matching).
 	for _, subPkg := range []string{
 		"crypto/internal/fips140/sha256",
 		"crypto/internal/fips140/subtle",
@@ -1461,7 +1461,7 @@ func TestDecomposeMIRSROAStructAndArray(t *testing.T) {
 		types.NewField(token.NoPos, nil, "b", int64T, false),
 	}, nil)
 
-	// 1. Multi-block diamond CFG with local struct OpAlloc promoted to SSA + OpPhi.
+	// Multi-block diamond CFG with local struct OpAlloc promoted to SSA + OpPhi.
 	fn := &mir.Func{Name: "sroaStruct", Values: []*mir.Value{{ID: mir.NoValue}}}
 	entry := &mir.Block{Index: 0, Function: fn}
 	thenBlk := &mir.Block{Index: 1, Function: fn}
@@ -1534,7 +1534,7 @@ func TestDecomposeMIRSROAStructAndArray(t *testing.T) {
 		t.Fatalf("phiCount = %d, want 2 (one per struct field)", phiCount)
 	}
 
-	// 2. Small array [2]int64 with constant indices promoted, plus decomposeBuiltin len("hello") -> 5.
+	// Small array [2]int64 with constant indices promoted, plus decomposeBuiltin len("hello") -> 5.
 	arrT := types.NewArray(int64T, 2)
 	fn2 := &mir.Func{Name: "sroaArray", Values: []*mir.Value{{ID: mir.NoValue}}}
 	b0 := &mir.Block{Index: 0, Function: fn2}

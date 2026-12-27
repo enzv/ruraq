@@ -4070,7 +4070,7 @@ func TestBPFLoopVprintkAndUserRingBuf(t *testing.T) {
 		return col, prog
 	}
 
-	// 1. Live BPF_PROG_TEST_RUN of bpf_loop (500-iter bound + early break).
+	// Live BPF_PROG_TEST_RUN of bpf_loop (500-iter bound + early break).
 	_, loopProg := loadXDP("testdata/control.go", "BPFLoopLargeSum")
 	pkt := make([]byte, minXDPPacketBytes)
 	binary.LittleEndian.PutUint32(pkt[0:4], 200)
@@ -4086,7 +4086,7 @@ func TestBPFLoopVprintkAndUserRingBuf(t *testing.T) {
 		t.Fatalf("BPFLoopLargeSum sum(0..9) = %d, want 45", got)
 	}
 
-	// 2. Live BPF_PROG_TEST_RUN of TAITime + bpf_trace_vprintk (>3 integer args).
+	// Live BPF_PROG_TEST_RUN of TAITime + bpf_trace_vprintk (>3 integer args).
 	_, taiProg := loadXDP("testdata/tracing.go", "TraceTAITimeAndVprintk")
 	taiPkt := make([]byte, minXDPPacketBytes)
 	ret, out, err = taiProg.Test(taiPkt)
@@ -4097,7 +4097,7 @@ func TestBPFLoopVprintkAndUserRingBuf(t *testing.T) {
 		t.Fatalf("TraceTAITimeAndVprintk returned 0 TAI timestamp")
 	}
 
-	// 3. Live kernel verifier check for BPF_MAP_TYPE_USER_RINGBUF + bpf_user_ringbuf_drain.
+	// Live kernel verifier check for BPF_MAP_TYPE_USER_RINGBUF + bpf_user_ringbuf_drain.
 	_, urbProg := loadXDP("testdata/maps.go", "DrainUserCommands")
 	urbPkt := make([]byte, minXDPPacketBytes)
 	ret, out, err = urbProg.Test(urbPkt)
@@ -11010,7 +11010,7 @@ func TestKsockLSMExport(t *testing.T) {
 	}
 	defer lsmLink.Close()
 
-	// 1. Point KsockLSMSock at collector 1.
+	// Point KsockLSMSock at collector 1.
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockLSMInit1"]); err != nil || res != 0 {
 		t.Fatalf("KsockLSMInit1() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -11036,7 +11036,7 @@ func TestKsockLSMExport(t *testing.T) {
 		t.Logf("observed PID=%d (test PID=%d)", gotPID, os.Getpid())
 	}
 
-	// 2. Reconfigure KsockLSMSock to collector 2.
+	// Reconfigure KsockLSMSock to collector 2.
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockLSMInit2"]); err != nil || res != 0 {
 		t.Fatalf("KsockLSMInit2() = (%d, %v), want (0, nil)", res, err)
 	}
@@ -11055,7 +11055,7 @@ func TestKsockLSMExport(t *testing.T) {
 		t.Fatalf("collector2 payload len = %d, want 20", n2)
 	}
 
-	// 3. Disable KsockLSMSock and verify no further datagrams arrive.
+	// Disable KsockLSMSock and verify no further datagrams arrive.
 	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockLSMDisable"]); err != nil || res != 0 {
 		t.Fatalf("KsockLSMDisable() = (%d, %v), want (0, nil)", res, err)
 	}

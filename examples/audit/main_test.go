@@ -78,7 +78,7 @@ func TestAudit(t *testing.T) {
 	}
 	defer func() { _ = objs.Close() }()
 
-	// 1. Trigger iter/task and confirm tasksSeen > 0 and task comm captured.
+	// Trigger iter/task and confirm tasksSeen > 0 and task comm captured.
 	iterLink, err := link.AttachIter(link.IterOptions{Program: objs.WalkTasks})
 	if err != nil {
 		t.Fatalf("AttachIter(WalkTasks): %v", err)
@@ -103,7 +103,7 @@ func TestAudit(t *testing.T) {
 		t.Fatal("tasksSeen = 0 after draining iter/task, want > 0")
 	}
 
-	// 2. Capture correlated raw sys_enter/sys_exit events via BPF_MAP_TYPE_QUEUE.
+	// Capture correlated raw sys_enter/sys_exit events via BPF_MAP_TYPE_QUEUE.
 	selfPID := uint32(os.Getpid())
 	if err := objs.TargetPID.Put(uint32(0), selfPID); err != nil {
 		t.Fatalf("TargetPID.Put(%d): %v", selfPID, err)

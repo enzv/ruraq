@@ -8899,10 +8899,13 @@ func (b *backend) emitLocalStorageAddress(storage localStorage, dst asm.Register
 }
 
 // lowerZeroCapOrDeleteAppendIR lowers two common Go stdlib append idioms:
-//  1. Zero-cap cloning: append([]T(nil), s...) / append([]byte(""), s...) into
-//     a pre-allocated backing buffer (b.makeSliceStorageIR or b.byteSliceStorageIR).
-//  2. In-place shrinking slices.Delete: append(s[:i], s[j:]...) via a bounded
-//     forward overlapping element move loop on s's existing backing.
+// Zero-cap cloning: append([]T(nil), s...) / append([]byte(""), s...) into
+//
+//	a pre-allocated backing buffer (b.makeSliceStorageIR or b.byteSliceStorageIR).
+//
+// In-place shrinking slices.Delete: append(s[:i], s[j:]...) via a bounded
+//
+//	forward overlapping element move loop on s's existing backing.
 func (b *backend) lowerZeroCapOrDeleteAppendIR(call *InstructionIR) (bool, error) {
 	if call == nil || call.Call == nil || len(call.Call.Args) != 2 {
 		return false, nil

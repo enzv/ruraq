@@ -93,7 +93,7 @@ func TestTrace(t *testing.T) {
 	}
 	defer func() { _ = exitLink.Close() }()
 
-	// 1. Create an executable regular file on /tmp (avoiding 9pfs atomic_open
+	// Create an executable regular file on /tmp (avoiding 9pfs atomic_open
 	// mounts that bypass vfs_open in Linux 7.4+), then open it read-write via
 	// openat2 so vfs_open observes write intent on an existing regular file.
 	probeDir, err := os.MkdirTemp("/tmp", "ruraq-trace-*")
@@ -114,7 +114,7 @@ func TestTrace(t *testing.T) {
 	}
 	_ = unix.Close(rwFD)
 
-	// 2. Trigger a read-only openat2 call on the created executable.
+	// Trigger a read-only openat2 call on the created executable.
 	fd, err := unix.Openat2(unix.AT_FDCWD, probePath, &unix.OpenHow{
 		Flags:   unix.O_RDONLY,
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
@@ -123,7 +123,7 @@ func TestTrace(t *testing.T) {
 		_ = unix.Close(fd)
 	}
 
-	// 3. Trigger a denied openat2 call (O_CREAT|O_DIRECTORY returns -EINVAL).
+	// Trigger a denied openat2 call (O_CREAT|O_DIRECTORY returns -EINVAL).
 	_, _ = unix.Openat2(unix.AT_FDCWD, probePath, &unix.OpenHow{
 		Flags: unix.O_CREAT | unix.O_DIRECTORY,
 		Mode:  0o600,

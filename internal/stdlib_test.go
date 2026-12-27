@@ -421,7 +421,7 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 	}
 	internal.RecordStdlibAuditCompiler(t, "compiled", len(progSpec.Instructions))
 
-	// Stage 3: Always verify gc == isa.VM on host and kernel runs.
+	// Always verify gc == isa.VM on host and kernel runs.
 	gcRets := make([]uint32, len(fixture.vectors))
 	gcOuts := make([][]byte, len(fixture.vectors))
 	for i, vec := range fixture.vectors {
