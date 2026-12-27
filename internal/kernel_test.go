@@ -10470,6 +10470,33 @@ func TestObjectsTaskOwnership(t *testing.T) {
 	requireKernelObjectIntegration(t)
 	requireKernelKfuncs(t, internal.TaskAcquireKfunc, internal.TaskReleaseKfunc)
 
+	t.Run("TaskInferredKptrStore", func(t *testing.T) {
+		art := kernelProgramArtifact{source: "internal/testdata/objects.go", entry: "TaskInferredKptrStore", kind: ebpf.Syscall}
+		obj, err := kernelTestObject(t, art, &internal.Options{License: "GPL", EnableCORE: true})
+		if err != nil {
+			t.Fatalf("CompileObject(TaskInferredKptrStore): %v", err)
+		}
+		sp, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+		if err != nil {
+			t.Fatalf("LoadCollectionSpec(TaskInferredKptrStore): %v", err)
+		}
+		col, err := ebpf.NewCollection(sp)
+		if err != nil {
+			var verifierError *ebpf.VerifierError
+			if errors.As(err, &verifierError) && internal.DeniedKernelKfunc(verifierError) != "" {
+				testenv.SkipUnsupported(t, "syscall-kfunc-denied", "kernel does not permit a task ownership kfunc in a syscall program: %+v", verifierError)
+			}
+			t.Fatalf("load TaskInferredKptrStore: %s", formatKernelLoadError(err))
+		}
+		defer col.Close()
+		res, err := kernelSyscallProgramRun(t, col.Programs["TaskInferredKptrStore"])
+		if err != nil || res != 0 {
+			t.Fatalf("TaskInferredKptrStore.Run = (%d, %v), want (0, nil)", int32(res), err)
+		}
+	})
+
+	requireKernelKfuncs(t, "bpf_task_from_vpid", internal.TaskReleaseKfunc)
+
 	const entry = "TaskAcquireRelease"
 	artifact := kernelProgramArtifact{source: "internal/testdata/objects.go", entry: entry, kind: ebpf.Syscall}
 	object, err := kernelTestObject(t, artifact, &internal.Options{License: "GPL", EnableCORE: true})
@@ -10505,7 +10532,6 @@ func TestObjectsTaskOwnership(t *testing.T) {
 	}
 
 	for _, entry := range []string{
-		"TaskInferredKptrStore",
 		"TaskAutoReleaseEarlyReturn",
 		"TaskAutoReleaseLoop",
 		"TaskAutoReleaseConditionalTransfer",

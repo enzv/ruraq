@@ -1541,9 +1541,45 @@ func maxOtherCalleeStackIR(caller, skip *mir.Func, sizes types.Sizes) int {
 
 // canInlineCalleeIR decides whether callee is eligible for inlining into
 // caller under size, recursion, and combined-stack budgets.
+func isKernelProjectionFieldAddrIR(fn *mir.Func, id mir.ValueID) bool {
+	if fn == nil || id == mir.NoValue {
+		return false
+	}
+	v := fn.Value(id)
+	if v == nil || v.Def == nil || v.Def.Operation != mir.OpFieldAddr || len(v.Def.Args) != 1 {
+		return false
+	}
+	base := fn.Value(v.Def.Args[0])
+	if base == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct)
+	if !ok {
+		return false
+	}
+	for i := range st.NumFields() {
+		if named, ok := types.Unalias(st.Field(i).Type()).(*types.Named); ok &&
+			named.Obj() != nil && named.Obj().Name() == "KernelType" {
+			return true
+		}
+	}
+	return false
+}
+
 func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, callSiteCount int, recursive bool, sizes types.Sizes, hooks InlineHooks) bool {
 	if caller == nil || callee == nil || caller == callee || recursive {
 		return false
+	}
+	if call != nil && call.Call != nil {
+		for _, argID := range call.Call.Args {
+			if isKernelProjectionFieldAddrIR(caller, argID) {
+				return false
+			}
+		}
 	}
 	insns := functionIRInsnCount(callee)
 	if insns == 0 {
@@ -1926,6 +1962,11 @@ func valueTracesToLocalPointerIR(fn *mir.Func, id mir.ValueID, seen map[mir.Valu
 		return false
 	}
 	if v.Kind == mir.ValParam {
+		if ptr, ok := types.Unalias(v.Type).Underlying().(*types.Pointer); ok {
+			if named, ok := types.Unalias(ptr.Elem()).(*types.Named); ok && named.Obj() != nil && named.Obj().Name() == "Task" {
+				return false
+			}
+		}
 		return true
 	}
 	if v.Def == nil {

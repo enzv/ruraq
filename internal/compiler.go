@@ -2946,7 +2946,10 @@ func validateEntrySignature(function *types.Func, contract *programContract, con
 	if signature.Variadic() {
 		return FormatError("entry must be a non-generic function without a receiver or variadic parameters")
 	}
-	if signature.Params().Len() == 2 && bpf.IsContextType(signature.Params().At(1).Type(), sourcePackagePath, "Task") && contractSupportsCurrentTask(contract) {
+	if signature.Params().Len() == 2 && bpf.IsContextType(signature.Params().At(1).Type(), sourcePackagePath, "Task") {
+		if !contractSupportsCurrentTask(contract) {
+			return FormatError("contextual *ruraq.Task parameter is not supported in %s hooks", contract.name)
+		}
 		contract.hasCurrentTaskParam = true
 		contract.currentTaskParam = 1
 	} else if signature.Params().Len() != len(currentBPF.Entry.ArgumentRegisters) {
