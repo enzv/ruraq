@@ -65,7 +65,7 @@ $(program): $(sources)
 ifeq ($(AUDIT),1)
 test:
 	mkdir -p "$(CURDIR)/.artifacts"
-	cd "$(srcdir)" && RURAQ_STDLIB_AUDIT=1 $(GO) test -json -run '^TestStdlibAudit$$' ./internal > .artifacts/stdlib-audit.jsonl
+	cd "$(srcdir)" && RURAQ_STDLIB_AUDIT=1 $(GO) test -count=1 -json -run '^TestStdlibAudit$$' ./internal > .artifacts/stdlib-audit.jsonl
 	@printf 'Stdlib audit: %s\n' "$(abspath $(srcdir)/.artifacts/stdlib-audit.jsonl)"
 else
 test:
@@ -142,7 +142,7 @@ kernel:
 			mkdir -p "$$cache"; \
 			if [ ! -f "$$cache/stdlib.ready" ]; then \
 				printf 'Precompiling stdlib audit probes on host...\n'; \
-				(RURAQ_STDLIB_AUDIT=1 RURAQ_ELF_CACHE_DIR="$$cache" $(GO) test -run '^TestStdlibAudit$$' ./internal >/dev/null); \
+				(RURAQ_STDLIB_AUDIT=1 RURAQ_ELF_CACHE_DIR="$$cache" $(GO) test -count=1 -run '^TestStdlibAudit$$' ./internal >/dev/null); \
 				touch "$$cache/stdlib.ready"; \
 			fi; \
 			printf '%s\n' \
@@ -183,7 +183,7 @@ kernel:
 			exit "$$rc"; \
 		fi; \
 		cd "$(srcdir)"; \
-		RURAQ_STDLIB_AUDIT=1 $(GO) test -json -run '^TestStdlibAudit$$' ./internal > "$$output/stdlib-audit.jsonl"; \
+		RURAQ_STDLIB_AUDIT=1 $(GO) test -count=1 -json -run '^TestStdlibAudit$$' ./internal > "$$output/stdlib-audit.jsonl"; \
 		printf 'Stdlib audit: %s\n' "$$output/stdlib-audit.jsonl"; \
 		exit 0; \
 	fi; \
@@ -232,7 +232,7 @@ kernel:
 	' _ "$$bins" "$(GO)" < "$$bins/manifest.txt"; \
 	if [ "$(STDLIB_AUDIT)" = "1" ] && [ ! -f "$$cache/stdlib.ready" ]; then \
 		printf 'Precompiling stdlib audit probes on host...\n'; \
-		(RURAQ_STDLIB_AUDIT=1 RURAQ_ELF_CACHE_DIR="$$cache" $(GO) test -run '^TestStdlibAudit$$' ./internal >/dev/null); \
+		(RURAQ_STDLIB_AUDIT=1 RURAQ_ELF_CACHE_DIR="$$cache" $(GO) test -count=1 -run '^TestStdlibAudit$$' ./internal >/dev/null); \
 		touch "$$cache/stdlib.ready"; \
 	fi; \
 	printf '%s\n' \

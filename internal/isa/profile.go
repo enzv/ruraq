@@ -247,9 +247,21 @@ var (
 	}
 )
 
+// ProbedFeatures holds capabilities that BTF cannot establish. Leave a flag
+// unset unless the target accepts that instruction family or verifier rule.
+type ProbedFeatures struct {
+	HasMOVSX             bool
+	HasMEMSX             bool
+	HasBSWAP             bool
+	HasSDIV              bool
+	HasGOTOL             bool
+	HasSleepableSpinLock bool
+}
+
 // Target describes the eBPF ISA, calling conventions, and kernel feature flags
 // available for code generation and verification.
 type Target struct {
+	ProbedFeatures
 	ByteOrder             binary.ByteOrder
 	Instructions          InstructionForms
 	Entry                 CallConvention
@@ -263,18 +275,12 @@ type Target struct {
 	HasNetnsCookie        bool
 	HasKfuncMod           bool
 	HasIterNum            bool
-	HasMOVSX              bool
-	HasMEMSX              bool
-	HasBSWAP              bool
-	HasSDIV               bool
-	HasGOTOL              bool
 	HasDynptrSlice        bool
 	HasDynptrCopy         bool
 	HasDynptrSkbMeta      bool
 	HasXDPPullData        bool
 	HasXDPRXMetadata      bool
 	HasSockAddrSetSunPath bool
-	HasSleepableSpinLock  bool
 	HasMapElemCount       bool
 	HasGlobalArgTags      bool
 	HasMayGoto            bool
@@ -589,17 +595,6 @@ func TargetForBTF(spec *btf.Spec) Target {
 		hasName("bpf_iter_bits_new") || hasName("bpf_preempt_disable") ||
 		hasName("bpf_crypto_ctx_create") || hasName("bpf_xdp_flow_lookup") ||
 		hasName("bpf_global_arg_tags")
-	hasCPUv4 := hasDynamicControlISA || t.HasDynptrSlice || hasName("bpf_sock_destroy") || t.HasMapElemCount ||
-		hasName("bpf_cpumask_create") || hasName("bpf_rbtree_add_impl") ||
-		hasName("bpf_cpuv4")
-	if hasCPUv4 {
-		t.HasMOVSX = true
-		t.HasMEMSX = true
-		t.HasBSWAP = true
-		t.HasSDIV = true
-		t.HasGOTOL = true
-		t.HasSleepableSpinLock = true
-	}
 	if hasDynamicControlISA {
 		t.HasGlobalArgTags = true
 		t.HasMayGoto = true
@@ -625,24 +620,6 @@ func TargetForBTF(spec *btf.Spec) Target {
 	}
 	if hasName("bpf_universal_pid_tgid") {
 		t.HasUniversalPidTgid = true
-	}
-	if hasName("bpf_movsx") {
-		t.HasMOVSX = true
-	}
-	if hasName("bpf_memsx") {
-		t.HasMEMSX = true
-	}
-	if hasName("bpf_bswap") {
-		t.HasBSWAP = true
-	}
-	if hasName("bpf_sdiv") {
-		t.HasSDIV = true
-	}
-	if hasName("bpf_gotol") {
-		t.HasGOTOL = true
-	}
-	if hasName("bpf_sleepable_spinlock") {
-		t.HasSleepableSpinLock = true
 	}
 	if hasExtendedABI {
 		t.HasStackArgsR11 = true

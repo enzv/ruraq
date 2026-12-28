@@ -1,8 +1,8 @@
 ---
 title: "Standard Library Coverage"
-description: "Empirical compilation and Linux verifier coverage for Go standard library packages."
+description: "Compilation, verifier acceptance and execution parity for Go standard library symbols."
 layout: "stdlib"
 weight: 20
 ---
 
-Derived directly from raw TestStdlibAudit go test -json logs. Observed results record representative package probes compiled from reachable Go SSA or kernel contracts and are not independent proofs of full package support. Operations requiring GC, dynamic goroutines, or userspace syscalls remain unsupported.
+The audit uses representative tests and generated probes for in-scope symbols. A verified result means the compiled program matched Go on the tested inputs. An accepted probe only establishes that the kernel verifier accepted the program. The combined view requires the same result on every listed kernel.

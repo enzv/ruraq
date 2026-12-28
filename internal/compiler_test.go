@@ -1706,6 +1706,84 @@ func TestXDPFragmentReader(t *testing.T) {
 	}
 }
 
+func TestXDPFragmentResizeHelpers(t *testing.T) {
+	headTail := []asm.BuiltinFunc{asm.FnXdpAdjustHead, asm.FnXdpAdjustTail}
+	headLenTail := []asm.BuiltinFunc{asm.FnXdpAdjustHead, asm.FnXdpGetBuffLen, asm.FnXdpAdjustTail}
+	for _, tc := range []struct {
+		entry, section string
+		want           []asm.BuiltinFunc
+	}{
+		{"XDPDataPrefixSlice", "xdp", headTail},
+		{"XDPDataPrefixSlice", "xdp.frags", headLenTail},
+		{"XDPDataPrefixSlice", "xdp.frags/devmap", headLenTail},
+		{"XDPDataPrefixSlice", "xdp.frags/cpumap", headLenTail},
+		{"XDPShrinkData", "xdp.frags", headTail},
+	} {
+		t.Run(tc.entry+"/"+tc.section, func(t *testing.T) {
+			obj, err := testCompileObject("testdata/network.go", tc.entry, ebpf.XDP, &Options{Section: tc.section, License: "GPL"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+			if err != nil {
+				t.Fatal(err)
+			}
+			prog := spec.Programs[tc.entry]
+			if prog.SectionName != tc.section || (prog.Flags&unix.BPF_F_XDP_HAS_FRAGS != 0) != (tc.section != "xdp") {
+				t.Fatalf("unexpected section %q or flags %#x for %q", prog.SectionName, prog.Flags, tc.section)
+			}
+			var helpers []asm.BuiltinFunc
+			for _, ins := range prog.Instructions {
+				if ins.IsBuiltinCall() {
+					helpers = append(helpers, asm.BuiltinFunc(ins.Constant))
+				}
+			}
+			if !slices.Equal(helpers, tc.want) {
+				t.Fatalf("resize helpers = %v, want %v", helpers, tc.want)
+			}
+		})
+	}
+}
+
+func TestXDPFragmentResize(t *testing.T) {
+	const entry = "XDPDataFirst64"
+	obj, err := testCompileObject("testdata/network.go", entry, ebpf.XDP, &Options{Section: "xdp.frags", License: "GPL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		linear    uint64
+		wantRet   uint64
+		wantDelta int32
+	}{
+		{128, testenv.XDPPass, -576},
+		{64, testenv.XDPPass, -576},
+		{63, testenv.XDPDrop, 0},
+	} {
+		// Direct accesses see only the linear head. XDP helpers use all of Data.
+		ctx := &isa.VMContext{Data: make([]byte, 640), Ctx: make([]byte, 24)}
+		isa.WriteLE(ctx.Ctx[0:4], isa.VMMemBase)
+		isa.WriteLE(ctx.Ctx[4:8], isa.VMMemBase+tc.linear)
+		isa.WriteLE(ctx.Ctx[8:12], isa.VMMemBase)
+		var delta int32
+		ctx.Helper = func(fn asm.BuiltinFunc, _, r2, _, _, _ uint64) (uint64, bool) {
+			if fn == asm.FnXdpAdjustTail {
+				delta = int32(r2)
+			}
+			return 0, false
+		}
+		ret, err := isa.InterpretObject(obj, entry, ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLen := 640 + int(tc.wantDelta)
+		if ret != tc.wantRet || delta != tc.wantDelta || len(ctx.Data) != wantLen {
+			t.Errorf("linear=%d: got verdict=%d delta=%d len=%d, want verdict=%d delta=%d len=%d",
+				tc.linear, ret, delta, len(ctx.Data), tc.wantRet, tc.wantDelta, wantLen)
+		}
+	}
+}
+
 func TestPacketReadOnly(t *testing.T) {
 	for _, tc := range []struct {
 		entry, section string
@@ -5539,9 +5617,12 @@ func TestCompileCollectionSpinLocks(t *testing.T) {
 		{entry: "SpinLockHash", mapName: "SpinHash", kind: ebpf.XDP, mapType: ebpf.Hash},
 		{entry: "SpinLockHashDefer", mapName: "SpinHash", kind: ebpf.XDP, mapType: ebpf.Hash},
 		{entry: "SpinLockArray", mapName: "SpinArray", kind: ebpf.XDP, mapType: ebpf.Array},
+		{entry: "SpinLockSleepable", mapName: "SpinArray", kind: ebpf.Syscall, mapType: ebpf.Array},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
-			object, err := testCompileObject("testdata/maps.go", test.entry, test.kind, &Options{License: "GPL", EnableBTF: true, EnableCORE: test.core})
+			opts := &Options{License: "GPL", EnableBTF: true, EnableCORE: test.core}
+			opts.ProbedFeatures.HasSleepableSpinLock = test.kind == ebpf.Syscall
+			object, err := testCompileObject("testdata/maps.go", test.entry, test.kind, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5607,6 +5688,7 @@ func TestCompileCollectionRejectsInvalidSpinLocks(t *testing.T) {
 		{entry: "SpinLockTracepoint", kind: ebpf.TracePoint, want: "target that supports BPF spin locks"},
 		{entry: "SpinLockKprobe", kind: ebpf.Kprobe, want: "target that supports BPF spin locks"},
 		{entry: "SpinLockPerfEvent", kind: ebpf.PerfEvent, want: "target that supports BPF spin locks"},
+		{entry: "SpinLockSleepable", kind: ebpf.Syscall, want: "requires kernel support for sleepable spin locks"},
 		{entry: "SpinLockTaskStorage", kind: ebpf.TracePoint, want: "sync.Mutex is not supported by task storage map values"},
 	} {
 		t.Run(test.entry, func(t *testing.T) {
@@ -16214,7 +16296,7 @@ func TestStdlibStringsRejectsUnboundedArguments(t *testing.T) {
 // (stdlib.outcome, stdlib.reason) pair without ad-hoc regexes.
 func ClassifyStdlibAuditError(err error) (outcome, reason string) {
 	if err == nil {
-		return "verified", ""
+		return "compiled_only", ""
 	}
 	var diag *diagnosticError
 	code, msg := "", err.Error()
@@ -17273,6 +17355,14 @@ func BuildStdlibAuditProbe(pkgPath string, fn *types.Func) ([]byte, bool) {
 	return BuildStdlibAuditProbeWithOptions(pkgPath, fn, StdlibProbeOptions{ProgramType: ebpf.XDP})
 }
 
+// These contracts require valid constant strings even for the first attempt
+// with otherwise packet-derived arguments.
+var netipProbeInputs = map[string]string{
+	"MustParseAddr":     "192.0.2.1",
+	"MustParsePrefix":   "192.0.2.0/24",
+	"MustParseAddrPort": "192.0.2.1:443",
+}
+
 // BuildStdlibAuditProbeWithOptions builds a typed go/ast probe for fn using
 // the requested entry hook and argument synthesis mode.
 func BuildStdlibAuditProbeWithOptions(pkgPath string, fn *types.Func, opts StdlibProbeOptions) ([]byte, bool) {
@@ -17327,6 +17417,12 @@ func BuildStdlibAuditProbeWithOptions(pkgPath string, fn *types.Func, opts Stdli
 	args := make([]ast.Expr, 0, params.Len())
 	for i := range params.Len() {
 		pt := params.At(i).Type()
+		if pkgPath == "net/netip" && i == 0 {
+			if literal, ok := netipProbeInputs[fn.Name()]; ok {
+				args = append(args, &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(literal)})
+				continue
+			}
+		}
 		if sig.Variadic() && i == params.Len()-1 {
 			sl, ok := types.Unalias(substituteTypeParam(pt, resolved)).(*types.Slice)
 			if !ok {
@@ -17664,7 +17760,7 @@ func TestClassifyStdlibAuditError(t *testing.T) {
 		wantOutcome string
 		wantReason  string
 	}{
-		{"nil", nil, "verified", ""},
+		{"nil", nil, "compiled_only", ""},
 		{"heap", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "heap allocation"}, "out_of_scope", "heap"},
 		{"reflect", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "reflect.TypeOf requires runtime metadata"}, "out_of_scope", "reflect"},
 		{"concurrency", &diagnosticError{Code: "runtime-semantics", Phase: PhaseAnalyze, Message: "goroutine scheduling"}, "out_of_scope", "concurrency"},
@@ -20132,6 +20228,39 @@ func NativeLocalChannelRoundTrip[T comparable](source T, mutate func(*T)) LocalC
 	return nativeLocalChannelRoundTrip(source, mutate)
 }
 
+// CheckCPUv4Arith checks the instructions emitted for CPUv4ArithAndSwap.
+func CheckCPUv4Arith(t *testing.T, insns asm.Instructions, want isa.ProbedFeatures) {
+	t.Helper()
+	var movsx, memsx, bswap, sdiv, smod bool
+	for _, ins := range insns {
+		class := ins.OpCode.Class()
+		switch class {
+		case asm.LdXClass:
+			memsx = memsx || ins.OpCode.Mode() == asm.MemSXMode
+		case asm.ALUClass, asm.ALU64Class:
+			switch ins.OpCode.ALUOp() {
+			case asm.MovSX8, asm.MovSX16, asm.MovSX32:
+				movsx = true
+			case asm.Swap:
+				bswap = bswap || class == asm.ALU64Class
+			case asm.SDiv:
+				sdiv = true
+			case asm.SMod:
+				smod = true
+			}
+		case asm.Jump32Class:
+			if ins.OpCode.JumpOp() == asm.Ja && !want.HasGOTOL {
+				t.Fatal("unexpected long jump on portable target")
+			}
+		}
+	}
+	// Packet reads in this fixture are unsigned, with signed conversions
+	// afterwards. MEMSX is optional when permitted and forbidden otherwise.
+	if movsx != want.HasMOVSX || memsx && !want.HasMEMSX || bswap != want.HasBSWAP || sdiv != want.HasSDIV || smod != want.HasSDIV {
+		t.Fatalf("CPUv4ArithAndSwap emitted movsx=%v memsx=%v bswap=%v sdiv=%v smod=%v for %+v", movsx, memsx, bswap, sdiv, smod, want)
+	}
+}
+
 func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 	t.Parallel()
 
@@ -20148,51 +20277,35 @@ func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("builder.Marshal: %v", err)
 	}
-	v4BTF, err := btf.LoadSpecFromReader(bytes.NewReader(rawBTF))
+	mapBTF, err := btf.LoadSpecFromReader(bytes.NewReader(rawBTF))
 	if err != nil {
 		t.Fatalf("btf.LoadSpecFromReader: %v", err)
 	}
 
-	// CPUv4 codegen emits MovSX/LoadMemSX, BSwap, SDiv, SMod for CPUv4ArithAndSwap.
-	objBytes, err := CompileObject("testdata/numeric.go", "CPUv4ArithAndSwap", ebpf.XDP, &Options{
-		License:   "Dual BSD/GPL",
-		KernelBTF: v4BTF,
-	})
-	if err != nil {
-		t.Fatalf("CompileObject(CPUv4ArithAndSwap): %v", err)
-	}
-	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objBytes))
-	if err != nil {
-		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
-	}
-	prog := spec.Programs["CPUv4ArithAndSwap"]
-	if prog == nil {
-		t.Fatal("missing CPUv4ArithAndSwap program")
-	}
-	var hasSDiv, hasSMod, hasBSwap, hasSX bool
-	for _, ins := range prog.Instructions {
-		cls := ins.OpCode.Class()
-		if cls == asm.ALUClass || cls == asm.ALU64Class {
-			switch ins.OpCode.ALUOp() {
-			case asm.SDiv:
-				hasSDiv = true
-			case asm.SMod:
-				hasSMod = true
-			case asm.MovSX8, asm.MovSX16, asm.MovSX32:
-				hasSX = true
-			case asm.Swap:
-				if cls == asm.ALU64Class {
-					hasBSwap = true
-				}
-			}
+	// Reuse the compiler and BTF to ensure each compilation has its own features.
+	compiler := NewCompiler("ruraq.dev")
+	compile := func(features isa.ProbedFeatures) []byte {
+		t.Helper()
+		const entry = "CPUv4ArithAndSwap"
+		obj, err := compiler.CompileObject("testdata/numeric.go", entry, ebpf.XDP, &Options{
+			License:        "Dual BSD/GPL",
+			KernelBTF:      mapBTF,
+			ProbedFeatures: features,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if cls == asm.LdXClass && ins.OpCode.Mode() == asm.MemSXMode {
-			hasSX = true
+		spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+		if err != nil {
+			t.Fatal(err)
 		}
+		CheckCPUv4Arith(t, spec.Programs[entry].Instructions, features)
+		return obj
 	}
-	if !hasSDiv || !hasSMod || !hasBSwap || !hasSX {
-		t.Fatalf("CPUv4ArithAndSwap missing CPUv4 insns: sdiv=%v smod=%v bswap=%v sx=%v", hasSDiv, hasSMod, hasBSwap, hasSX)
-	}
+	objBytes := compile(isa.ProbedFeatures{HasMOVSX: true, HasMEMSX: true, HasBSWAP: true, HasSDIV: true, HasGOTOL: true})
+	compile(isa.ProbedFeatures{HasSDIV: true})
+	compile(isa.ProbedFeatures{HasSleepableSpinLock: true})
+	compile(isa.ProbedFeatures{})
 
 	// Verify VM execution of CPUv4 ELF matches edge case MinInt32/-1 and MinInt64/-1.
 	pkt := make([]byte, 40)
@@ -20227,10 +20340,10 @@ func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 	}
 	cntBytes, err := CompileObject("testdata/maps.go", "HashMapElemCount", ebpf.XDP, &Options{
 		License:   "Dual BSD/GPL",
-		KernelBTF: v4BTF,
+		KernelBTF: mapBTF,
 	})
 	if err != nil {
-		t.Fatalf("CompileObject(HashMapElemCount v4): %v", err)
+		t.Fatalf("CompileObject(HashMapElemCount): %v", err)
 	}
 	cntSpec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(cntBytes))
 	if err != nil {

@@ -684,15 +684,30 @@ func TestVMXDPAdjustAndUAPICodecs(t *testing.T) {
 	}
 }
 
-func TestCPUv4InstructionsAndVM(t *testing.T) {
+func TestBTFDoesNotImplyProbedFeatures(t *testing.T) {
 	t.Parallel()
 
-	// TargetForBTF enables CPUv4 capabilities when dynptr_slice is present.
-	specV4 := buildBTFSpec(t, btfVoidFunc("bpf_dynptr_slice"))
-	tv4 := TargetForBTF(specV4)
-	if !tv4.HasMOVSX || !tv4.HasMEMSX || !tv4.HasBSWAP || !tv4.HasSDIV || !tv4.HasGOTOL || !tv4.HasDynptrSlice || !tv4.HasSleepableSpinLock {
-		t.Fatalf("TargetForBTF(dynptr_slice) = %+v, want CPUv4 + dynptr_slice + sleepable spinlock", tv4)
+	for _, name := range []string{
+		"bpf_dynptr_slice", "bpf_sock_destroy", "bpf_map_sum_elem_count",
+		"bpf_cpumask_create", "bpf_rbtree_add_impl", "bpf_throw",
+		"bpf_load_acq_store_rel", "bpf_ksock_sendto", "bpf_cpuv4",
+		"bpf_movsx", "bpf_memsx", "bpf_bswap", "bpf_sdiv", "bpf_gotol",
+		"bpf_sleepable_spinlock",
+	} {
+		t.Run(name, func(t *testing.T) {
+			target := TargetForBTF(buildBTFSpec(t, btfVoidFunc(name)))
+			if target.ProbedFeatures != (ProbedFeatures{}) {
+				t.Fatalf("%s alone enabled %+v", name, target.ProbedFeatures)
+			}
+			if name == "bpf_dynptr_slice" && !target.HasDynptrSlice {
+				t.Fatal("missing direct dynptr_slice capability")
+			}
+		})
 	}
+}
+
+func TestCPUv4InstructionsAndVM(t *testing.T) {
+	t.Parallel()
 
 	// Verify and interpret MOVSX8/16/32, MEMSX B/H/W, BSWAP 16/32/64, SDIV/SMOD, and GOTOL.
 	insns := asm.Instructions{

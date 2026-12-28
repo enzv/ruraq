@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 
 	"ruraq.dev/internal/check"
+	"ruraq.dev/internal/mir"
 )
 
 type localStorage struct {
@@ -4284,12 +4285,24 @@ func (b *backend) lowerXDPDataResizeIR(inst *InstructionIR) error {
 		emittedHelper = true
 		targetLen := int32(view.end - view.start)
 		skipTail := b.valueLabelIR(inst.ID, "xdp_data_tail_skip")
+		b.emit(asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord))
+		if b.contract.Flags&mir.BPFFlagXDPHasFrags != 0 {
+			// AdjustTail trims the whole packet. Measure it after any head
+			// adjustment, since data_end only covers the linear bytes.
+			b.emit(
+				kernelHelperInstruction(asm.FnXdpGetBuffLen),
+				asm.Mov.Reg(asm.R2, asm.R0),
+				asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
+			)
+		} else {
+			b.emit(
+				asm.LoadMem(asm.R2, asm.R1, 4, asm.Word), // data_end
+				asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), // data
+				asm.JLT.Reg(asm.R2, asm.R3, skipTail),
+				asm.Sub.Reg(asm.R2, asm.R3),
+			)
+		}
 		b.emit(
-			asm.LoadMem(asm.R1, asm.R10, b.contextSlot, asm.DWord),
-			asm.LoadMem(asm.R2, asm.R1, 4, asm.Word), // data_end
-			asm.LoadMem(asm.R3, asm.R1, 0, asm.Word), // data
-			asm.JLT.Reg(asm.R2, asm.R3, skipTail),
-			asm.Sub.Reg(asm.R2, asm.R3), // R2 = current pktLen
 			asm.Mov.Imm(asm.R3, targetLen),
 			asm.JLE.Reg(asm.R2, asm.R3, skipTail),
 			asm.Sub.Reg(asm.R3, asm.R2), // R3 = targetLen - pktLen (< 0)

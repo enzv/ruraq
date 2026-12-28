@@ -4,6 +4,7 @@
 package ruraq_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -1190,5 +1192,77 @@ func checkTxtarMultiFile(t *testing.T, testdataDir string) {
 	})
 	if err != nil {
 		t.Errorf("walk %s: %v", testdataDir, err)
+	}
+}
+
+func TestStdlibEvidenceAggregation(t *testing.T) {
+	dir := t.TempDir()
+	type row struct{ symbol, outcome, reason string }
+	for i, rows := range [][]row{
+		{
+			{"Parity", "verified", ""},
+			{"Probe", "verifier_accepted", "probe_only"},
+			{"Rejected", "compiled_only", "verifier_rejected"},
+			{"Mixed", "compiled_only", "kernel_unsupported"},
+		},
+		{
+			{"Parity", "verified", ""},
+			{"Probe", "verifier_accepted", "probe_only"},
+			{"Rejected", "compiled_only", "verifier_rejected"},
+			{"Mixed", "verified", ""},
+			{"Missing", "verified", ""},
+		},
+	} {
+		var log strings.Builder
+		for _, row := range rows {
+			for key, value := range map[string]string{
+				"pkg": "example", "symbol": row.symbol, "outcome": row.outcome, "reason": row.reason,
+			} {
+				fmt.Fprintf(&log, `{"Action":"attr","Test":"TestStdlibAudit/example/%s","Key":"stdlib.%s","Value":%q}`+"\n", row.symbol, key, value)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i+1)+".jsonl"), []byte(log.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	output, err := exec.CommandContext(t.Context(), "go", "run", "www/gendoc.go", "-parse-stdlib", dir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("parse stdlib evidence: %v\n%s", err, output)
+	}
+	var doc struct {
+		Summary  map[string]int
+		Kernels  []json.RawMessage
+		Packages []struct {
+			Symbols []struct{ Name, Status, Reason string }
+		}
+	}
+	if err := json.Unmarshal(output, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]int{
+		"totalSymbols": 5, "verifiedSymbols": 1, "verifierAcceptedSymbols": 1,
+		"compiledSymbols": 1, "partialSymbols": 2,
+	} {
+		if got := doc.Summary[key]; got != want {
+			t.Errorf("%s = %d, want %d", key, got, want)
+		}
+	}
+	if len(doc.Kernels) != 2 || len(doc.Packages) != 1 {
+		t.Fatalf("unexpected merged evidence: %s", output)
+	}
+	wantStatus := map[string]string{
+		"Parity": "verified", "Probe": "verifier_accepted", "Rejected": "compiled",
+		"Mixed": "partial", "Missing": "partial",
+	}
+	if len(doc.Packages[0].Symbols) != len(wantStatus) {
+		t.Fatalf("unexpected symbols: %+v", doc.Packages[0].Symbols)
+	}
+	for _, sym := range doc.Packages[0].Symbols {
+		if want, ok := wantStatus[sym.Name]; !ok || sym.Status != want {
+			t.Errorf("status for %s = %q, want %q", sym.Name, sym.Status, want)
+		}
+		if sym.Name == "Rejected" && (sym.Status != "compiled" || sym.Reason != "verifier_rejected") {
+			t.Errorf("lost verifier rejection: %+v", sym)
+		}
 	}
 }

@@ -13,6 +13,8 @@
     {{- $s := $data.summary -}}
     {{- $rawPath := $data.rawPath | default "data/stdlib.jsonl" -}}
     {{- $multi := and $data.kernels (gt (len $data.kernels) 0) -}}
+    {{- $labels := dict "verified" "verified" "verifier_accepted" "accepted" "compiled" "compiled only" "partial" "partial" "gap" "gap" "unsupported" "unsupported" -}}
+    {{- $classes := dict "verified" "ok" "verifier_accepted" "ns" "compiled" "noise" "partial" "mixed" "gap" "warn" "unsupported" "noise" -}}
     <div class="gobuild-controls">
       <div class="wrap gobuild-controls-inner">
         <label class="gobuild-control-label">
@@ -31,101 +33,77 @@
           Status:
           <select id="stdlibStatusSelect" class="gobuild-select">
             <option value="all" selected>all</option>
-            <option value="ok">{{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end }}</option>
-            <option value="partial">partial</option>
-            <option value="gap">gap</option>
-            <option value="unsupported">unsupported</option>
+            {{ range slice "verified" "verifier_accepted" "compiled" "partial" "gap" "unsupported" }}
+              <option value="{{ . }}">{{ index $labels . }}</option>
+            {{ end }}
           </select>
         </label>
         <span class="gobuild-summary" id="stdlibSummary">
           {{- with $data.goVersion }}{{ . }}, {{ end -}}
-          {{- len $data.packages }} packages, {{ add $s.verifiedSymbols $s.compiledSymbols }}/{{ $s.totalSymbols }} {{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end -}}
-          {{- if $multi }} across {{ len $data.kernels }} kernels{{ else if and $data.kernelEnabled $data.kernelRelease }}, Linux {{ $data.kernelRelease }}{{ end -}}
+          {{- len $data.packages }} packages, {{ $s.totalSymbols }} symbols · {{ $s.verifiedSymbols }} verified · {{ $s.verifierAcceptedSymbols }} accepted · {{ $s.compiledSymbols }} compiled only{{ if $s.partialSymbols }} · {{ $s.partialSymbols }} partial{{ end -}}
+          {{- if $multi }} across {{ len $data.kernels }} kernel{{ if gt (len $data.kernels) 1 }}s{{ end }}{{ else if and $data.kernelEnabled $data.kernelRelease }}, Linux {{ $data.kernelRelease }}{{ end -}}
         </span>
       </div>
     </div>
 
     <div class="wrap gobuild-table-wrap">
       <table class="build" id="stdlibTable">
+        <caption>Package counts show verified · accepted · compiled only. Select a package to inspect its symbols.</caption>
         <thead>
           <tr>
             <th class="col-head-left">Package</th>
             <th>Mode</th>
+            <th>Status</th>
             {{ if $multi }}
               {{ range $data.kernels }}
-                <th>{{ .short }}</th>
+                <th title="{{ .verifiedSymbols }} verified · {{ .verifierAcceptedSymbols }} accepted · {{ .compiledSymbols }} compiled only">{{ .short }}</th>
               {{ end }}
             {{ else }}
-              <th>Status</th>
-              <th>Symbols</th>
+              <th>Counts</th>
             {{ end }}
             <th class="col-head-left">Details</th>
           </tr>
         </thead>
         <tbody>
           {{ range $idx, $pkg := $data.packages }}
-            {{- $compiled := add $pkg.verified $pkg.compiled -}}
-            {{- $total := len $pkg.symbols -}}
-            {{- $symNames := slice -}}
-            {{- range $pkg.symbols -}}{{- $symNames = $symNames | append .name -}}{{- end -}}
-            {{- $statusClass := "noise" -}}
-            {{- if or (eq $pkg.status "verified") (eq $pkg.status "compiled") -}}{{- $statusClass = "ok" -}}
-            {{- else if eq $pkg.status "partial" -}}{{- $statusClass = "mixed" -}}
-            {{- else if eq $pkg.status "gap" -}}{{- $statusClass = "warn" -}}{{- end -}}
-            <tr class="build-row"
-                data-pkg-id="{{ $idx }}"
-                data-pkg="{{ $pkg.path | lower }}"
-                data-symbols="{{ delimit $symNames " " | lower }}"
-                data-status="{{ $pkg.status }}"
-                data-mode="{{ $pkg.mode }}"
-                data-has-gap="{{ if gt $pkg.gaps 0 }}true{{ else }}false{{ end }}">
+            <tr class="build-row" data-pkg-id="{{ $idx }}" data-pkg="{{ $pkg.path | lower }}">
               <td class="subject-name">
                 <a href="https://pkg.go.dev/{{ $pkg.path }}" target="_blank" rel="noopener noreferrer">{{ $pkg.path }}</a>
               </td>
               <td class="result"><span class="ns">{{ $pkg.mode }}</span></td>
+              <td class="result"><span class="{{ index $classes $pkg.status }}">{{ index $labels $pkg.status }}</span></td>
               {{ if $multi }}
                 {{ range $k := $data.kernels }}
-                  {{- $kv := 0 -}}
-                  {{- with $pkg.kernelVerified -}}
-                    {{- with index . $k.version -}}{{- $kv = . -}}{{- end -}}
-                  {{- end -}}
-                  {{- $cls := "noise" -}}
-                  {{- if and (gt $total 0) (eq $kv $total) -}}{{- $cls = "ok" -}}
-                  {{- else if gt $kv 0 -}}{{- $cls = "mixed" -}}{{- end -}}
-                  <td class="result"><span class="{{ $cls }}">{{ $kv }}/{{ $total }}</span></td>
+                  {{- $verified := index ($pkg.kernelVerified | default dict) $k.version | default 0 -}}
+                  {{- $accepted := index ($pkg.kernelVerifierAccepted | default dict) $k.version | default 0 -}}
+                  {{- $compiled := index ($pkg.kernelCompiled | default dict) $k.version | default 0 -}}
+                  <td class="result">{{ $verified }} · {{ $accepted }} · {{ $compiled }}</td>
                 {{ end }}
               {{ else }}
-                <td class="result"><span class="{{ $statusClass }}">{{ $pkg.status }}</span></td>
-                <td class="result"><span class="count">{{ $compiled }}/{{ $total }}</span></td>
+                <td class="result">{{ $pkg.verified }} · {{ $pkg.verifierAccepted }} · {{ $pkg.compiled }}</td>
               {{ end }}
-              <td class="count">{{ if gt $pkg.gaps 0 }}{{ $pkg.gaps }} gap{{ if gt $pkg.gaps 1 }}s{{ end }}{{ else }}{{ $total }} probe{{ if gt $total 1 }}s{{ end }}{{ end }}</td>
+              <td class="count">{{ len $pkg.symbols }} symbol{{ if ne (len $pkg.symbols) 1 }}s{{ end }}{{ with $pkg.gaps }}, {{ . }} gap{{ if ne . 1 }}s{{ end }}{{ end }}</td>
             </tr>
             {{ range $sym := $pkg.symbols }}
-              {{- $symClass := "noise" -}}
-              {{- if or (eq $sym.status "verified") (eq $sym.status "compiled") -}}{{- $symClass = "ok" -}}
-              {{- else if eq $sym.status "gap" -}}{{- $symClass = "warn" -}}{{- end -}}
-              <tr class="build-case-row" data-parent-pkg="{{ $idx }}" hidden>
+              <tr class="build-case-row" data-parent-pkg="{{ $idx }}" data-name="{{ $sym.name | lower }}"
+                  data-mode="{{ $sym.mode }}" data-status="{{ $sym.status }}" hidden>
                 <td class="case-name">{{ $sym.name }}</td>
-                <td class="result"><span class="noise">{{ if gt $sym.instructions 0 }}{{ $sym.instructions }} insns{{ else }}-{{ end }}</span></td>
+                <td class="result">{{ $sym.mode }}</td>
+                <td class="result"><span class="{{ index $classes $sym.status }}">{{ index $labels $sym.status }}</span></td>
                 {{ if $multi }}
                   {{ range $k := $data.kernels }}
-                    {{- $st := "unsupported" -}}
-                    {{- with $sym.kernels -}}
-                      {{- with index . $k.version -}}{{- $st = . -}}{{- end -}}
-                    {{- end -}}
-                    <td class="result">
-                      {{- if eq $st "verified" }}<span class="ok">ok</span>
-                      {{- else if eq $st "compiled" }}<span class="noise">skip</span>
-                      {{- else if eq $st "gap" }}<span class="warn">gap</span>
-                      {{- else }}<span class="noise">-</span>
-                      {{- end -}}
+                    {{- $st := index $sym.kernels $k.version -}}
+                    {{- $reason := index ($sym.kernelReasons | default dict) $k.version -}}
+                    <td class="result" title="{{ $reason | default "" }}">
+                      {{- if eq $reason "verifier_rejected" }}<span class="warn">rejected</span>
+                      {{- else if $st }}<span class="{{ index $classes $st }}">{{ index $labels $st }}</span>
+                      {{- else }}<span class="noise">—</span>{{ end -}}
                     </td>
                   {{ end }}
                 {{ else }}
-                  <td class="result"><span class="{{ $symClass }}">{{ $sym.status }}</span></td>
-                  <td class="result"></td>
+                  <td class="result">{{ with $sym.instructions }}{{ . }} insns{{ end }}</td>
                 {{ end }}
-                <td class="count">{{ with $sym.reason }}{{ . }}{{ else }}-{{ end }}</td>
+                <td class="count">{{ with $sym.reason }}{{ replace . "_" " " }}{{ else }}-{{ end }}</td>
               </tr>
             {{ end }}
           {{ end }}
@@ -135,10 +113,12 @@
 
     <div class="wrap">
       <div class="gobuild-legend">
-        <span><span class="ok">{{ if $data.kernelEnabled }}verified{{ else }}compiled{{ end }}</span> compiles to BPF ELF{{ if $data.kernelEnabled }} and passes verifier{{ end }}</span>
-        <span><span class="mixed">partial</span> some symbols compile</span>
-        <span><span class="warn">gap</span> compiler limitation on in-scope operation</span>
-        <span><span class="noise">unsupported</span> userspace / runtime operation</span>
+        <span><span class="ok">verified</span> matches Go on the interpreter and kernel for the tested inputs</span>
+        <span><span class="ns">accepted</span> passed the kernel verifier without a parity test</span>
+        <span><span class="noise">compiled only</span> produced ELF without confirmed acceptance, including verifier rejections</span>
+        <span><span class="mixed">partial</span> outcomes differ or evidence is missing across kernels or symbols</span>
+        <span><span class="warn">gap</span> compilation or test coverage gap</span>
+        <span><span class="noise">unsupported</span> outside the supported subset</span>
         {{ with $data.commit }}
           {{- $short := . -}}
           {{- if gt (len .) 8 -}}{{- $short = substr . 0 8 -}}{{- end -}}
@@ -179,18 +159,18 @@
         const status = statusSel.value;
         let shown = 0;
         for (const r of pkgRows) {
-          const textOk = !needle || r.dataset.pkg.includes(needle) || r.dataset.symbols.includes(needle);
-          const modeOk = mode === 'all' || r.dataset.mode === mode;
-          const statusOk = status === 'all' ||
-            (status === 'ok' && (r.dataset.status === 'verified' || r.dataset.status === 'compiled')) ||
-            (status === 'partial' && r.dataset.status === 'partial') ||
-            (status === 'gap' && r.dataset.hasGap === 'true') ||
-            (status === 'unsupported' && r.dataset.status === 'unsupported');
-          const visible = textOk && modeOk && statusOk;
-          r.hidden = !visible;
+          const packageMatches = r.dataset.pkg.includes(needle);
           const kids = childrenByPkg.get(r.dataset.pkgId) || [];
-          const showKids = visible && (expanded.has(r.dataset.pkgId) || (needle !== '' && !r.dataset.pkg.includes(needle)));
-          for (const k of kids) k.hidden = !showKids;
+          const showKids = expanded.has(r.dataset.pkgId) || !packageMatches;
+          let visible = false;
+          for (const k of kids) {
+            const match = (packageMatches || k.dataset.name.includes(needle)) &&
+              (mode === 'all' || k.dataset.mode === mode) &&
+              (status === 'all' || k.dataset.status === status);
+            k.hidden = !showKids || !match;
+            visible ||= match;
+          }
+          r.hidden = !visible;
           if (visible) shown++;
         }
         if (summary) summary.textContent = baseSummary.replace(/\b\d+ packages\b/, shown + ' packages');

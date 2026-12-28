@@ -509,6 +509,14 @@ func XDPShrinkData(ctx *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
+func XDPDataFirst64(ctx *ruraq.XDP) ruraq.Verdict {
+	if len(ctx.Data) < 64 {
+		return ruraq.Drop
+	}
+	ctx.Data = ctx.Data[:64]
+	return ruraq.Pass
+}
+
 func XDPDataPrefixSlice(ctx *ruraq.XDP) ruraq.Verdict {
 	if len(ctx.Data) < 24 {
 		return ruraq.Drop

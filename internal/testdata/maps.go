@@ -630,6 +630,14 @@ func SpinLockArray(xdp *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
+func SpinLockSleepable(_ *ruraq.Syscall) error {
+	stats := &SpinArray[0]
+	stats.mu.Lock()
+	stats.Packets++
+	stats.mu.Unlock()
+	return nil
+}
+
 func SpinLockCallsHelper(xdp *ruraq.XDP) ruraq.Verdict {
 	stats, ok := SpinHash[1]
 	if !ok {

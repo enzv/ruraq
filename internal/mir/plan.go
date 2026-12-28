@@ -157,6 +157,9 @@ type EntryABIPlan struct {
 	SlotKinds     []types.BasicKind
 }
 
+// BPFFlagXDPHasFrags is the BPF_F_XDP_HAS_FRAGS program load flag.
+const BPFFlagXDPHasFrags uint32 = 1 << 5
+
 // Contract exposes program contract metadata needed by semantic analysis
 // and BPF lowering.
 type Contract struct {

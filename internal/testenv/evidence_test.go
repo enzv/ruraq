@@ -254,6 +254,20 @@ func TestEvidenceCollectionFacts(t *testing.T) {
 	RecordGoParity(t, true)
 }
 
+func TestStdlibAuditStatus(t *testing.T) {
+	for outcome, want := range map[string]string{
+		"verified":          "verified",
+		"verifier_accepted": "verifier_accepted",
+		"compiled_only":     "compiled",
+		"compiler_gap":      "gap",
+		"out_of_scope":      "unsupported",
+	} {
+		if got := stdlibAuditStatus(outcome); got != want {
+			t.Errorf("stdlibAuditStatus(%q) = %q, want %q", outcome, got, want)
+		}
+	}
+}
+
 func TestEvidenceConventions(t *testing.T) {
 	authorizedAttrFuncs := map[string]bool{
 		// Legacy internal wrapper names (during migration)

@@ -64,6 +64,11 @@
 // [TaskFromVPID], [ProbeReadKernel], and [FieldExists] panic when called as
 // ordinary Go functions.
 //
+// Use named fields when constructing packet contexts in host tests. [TC],
+// [SocketFilter], [SKSKB], and [SocketMessage] now embed an unexported type
+// that provides NetnsCookie. Replace positional literals such as ruraq.TC{pkt}
+// with ruraq.TC{Data: pkt}.
+//
 // For the supported Go language subset, lowering rules, and hook reference,
 // see the [Ruraq language specification] and the [Ruraq examples].
 //

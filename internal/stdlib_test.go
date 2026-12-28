@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/importer"
@@ -17,7 +18,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -340,9 +340,78 @@ func stdlibCuratedCacheKey(file, entry string) string {
 	return fmt.Sprintf("stdlib-curated-%x", sum)
 }
 
-func stdlibProbeCacheKey(path, name string, fn *types.Func) string {
-	sum := sha256.Sum256([]byte(runtime.Version() + "\x00" + path + "\x00" + name + "\x00" + fn.Type().String()))
+func stdlibProbeCacheKey(path, name string, fn *types.Func, src []byte) string {
+	sum := sha256.Sum256([]byte(runtime.Version() + "\x00" + path + "\x00" + name + "\x00" + fn.Type().String() + "\x00" + string(src)))
 	return fmt.Sprintf("stdlib-probe-%x", sum)
+}
+
+// A rendered error loses the diagnostic code and includes unrelated call
+// sites. Preserve the two inputs to ClassifyStdlibAuditError alongside the
+// full text that is displayed in the audit.
+type cachedStdlibError struct {
+	Text    string
+	Code    string
+	Message string
+}
+
+func (e *cachedStdlibError) Error() string { return e.Text }
+
+func (e *cachedStdlibError) Unwrap() error {
+	if e.Code == "" && e.Message == "" {
+		return nil
+	}
+	return &diag.Error{Code: e.Code, Message: e.Message}
+}
+
+func writeStdlibCompileError(key string, err error) error {
+	cached := cachedStdlibError{Text: err.Error()}
+	var d *diag.Error
+	if errors.As(err, &d) {
+		cached.Code, cached.Message = d.Code, d.Message
+	}
+	data, marshalErr := json.Marshal(cached)
+	if marshalErr != nil {
+		return marshalErr
+	}
+	return testenv.WriteCachedCompileError(key, string(data))
+}
+
+func readStdlibCompileError(key string) (error, bool) {
+	data, ok := testenv.ReadCachedCompileError(key)
+	var cached cachedStdlibError
+	if !ok || json.Unmarshal([]byte(data), &cached) != nil || cached.Text == "" {
+		return nil, false
+	}
+	return &cached, true
+}
+
+func TestStdlibAuditCachedDiagnostic(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
+	t.Setenv(testenv.KernelELFCacheEnv, t.TempDir())
+	const key = "diagnostic"
+	if err := testenv.WriteCachedCompileError(key, "legacy error text"); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit := readStdlibCompileError(key); hit {
+		t.Fatal("unstructured error reused as a diagnostic")
+	}
+	for _, err := range []error{
+		&diag.Error{Code: "runtime-semantics", Message: "defer requires a statically ordered normal-return path"},
+		fmt.Errorf("slice call: %w", &diag.Error{Code: "safety-unproven", Message: "write through a non-local pointer"}),
+		errors.New("cannot prove loop termination"),
+	} {
+		if writeErr := writeStdlibCompileError(key, err); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		cached, hit := readStdlibCompileError(key)
+		if !hit || cached.Error() != err.Error() {
+			t.Fatalf("cached diagnostic = %v, want %v", cached, err)
+		}
+		got, reason := internal.ClassifyStdlibAuditError(cached)
+		if want, wantReason := internal.ClassifyStdlibAuditError(err); got != want || reason != wantReason {
+			t.Errorf("cached %v = %s/%s, want %s/%s", err, got, reason, want, wantReason)
+		}
+	}
 }
 
 type curatedCompileCall struct {
@@ -374,8 +443,8 @@ func loadCuratedStdlibFixtureELF(file, entry string) ([]byte, error, error) {
 		call.obj = cachedObj
 		return call.obj, nil, nil
 	}
-	if cachedErr, hit := testenv.ReadCachedCompileError(key); hit {
-		call.err = errors.New(cachedErr)
+	if cachedErr, hit := readStdlibCompileError(key); hit {
+		call.err = cachedErr
 		return nil, call.err, nil
 	}
 	if testenv.StdlibCacheOnly() {
@@ -386,7 +455,7 @@ func loadCuratedStdlibFixtureELF(file, entry string) ([]byte, error, error) {
 
 	obj, err := internal.CompileTestObject("testdata/"+file, entry, ebpf.XDP, &internal.Options{License: "GPL"})
 	if err != nil {
-		_ = testenv.WriteCachedCompileError(key, err.Error())
+		_ = writeStdlibCompileError(key, err)
 		call.err = err
 		return nil, err, nil
 	}
@@ -395,8 +464,11 @@ func loadCuratedStdlibFixtureELF(file, entry string) ([]byte, error, error) {
 	return obj, nil, nil
 }
 
-func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym, mode string, kernelEnabled bool) (outcome, reason string) {
+func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym string, kernelEnabled bool) (outcome, reason string) {
 	t.Helper()
+	if len(fixture.vectors) == 0 {
+		t.Fatalf("curated stdlib fixture %s has no parity vectors", fixture.entry)
+	}
 	file := stdlibFixtureFile(fixture.entry)
 	obj, err, cacheErr := loadCuratedStdlibFixtureELF(file, fixture.entry)
 	if cacheErr != nil {
@@ -405,12 +477,10 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
-		o, r := internal.ClassifyStdlibAuditError(err)
-		testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, o, r)
-		if fixture.compilerGap {
-			return o, r
+		if !fixture.compilerGap {
+			t.Errorf("curated stdlib fixture %s/%s (%s) failed to compile: %v", fixture.pkg, sym, fixture.entry, err)
 		}
-		t.Fatalf("curated stdlib fixture %s/%s (%s) failed to compile: %v", fixture.pkg, sym, fixture.entry, err)
+		return internal.ClassifyStdlibAuditError(err)
 	}
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
 	if err != nil {
@@ -437,32 +507,30 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 		vmRet, vmErr := isa.InterpretObject(obj, fixture.entry, vmCtx)
 		if vmErr != nil {
 			testenv.RecordGoParity(t, false)
-			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
-			t.Fatalf("isa.InterpretObject(%s): %v", fixture.entry, vmErr)
+			t.Errorf("isa.InterpretObject(%s): %v", fixture.entry, vmErr)
+			return "diverged", "other"
 		}
 		if uint32(vmRet) != gcRets[i] || len(vmCtx.Data) < len(gcOuts[i]) || !bytes.Equal(vmCtx.Data[:len(gcOuts[i])], gcOuts[i]) {
 			testenv.RecordGoParity(t, false)
-			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
-			t.Fatalf("gc != isa.VM divergence in %s/%s (%s): vm=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
+			t.Errorf("gc != isa.VM divergence in %s/%s (%s): vm=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
 				fixture.pkg, sym, fixture.entry, vmRet, vmCtx.Data[:min(len(vmCtx.Data), len(gcOuts[i]))], gcRets[i], gcOuts[i])
+			return "diverged", "other"
 		}
 	}
 
 	if !kernelEnabled {
 		testenv.RecordGoParity(t, true)
 		internal.RecordStdlibAuditCapability(t)
-		testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "no_kernel")
 		return "compiled_only", "no_kernel"
 	}
 	collection, err := testenv.LoadCollectionFromELF(t, fixture.entry, obj, ebpf.ProgramOptions{})
 	if err != nil {
 		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
 		if errors.Is(err, ebpf.ErrNotSupported) {
-			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "kernel_unsupported")
 			return "compiled_only", "kernel_unsupported"
 		}
-		testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "compiled_only", "verifier_rejected")
-		t.Fatalf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
+		t.Errorf("curated stdlib fixture %s/%s (%s) rejected by kernel verifier: %v", fixture.pkg, sym, fixture.entry, err)
+		return "compiled_only", "verifier_rejected"
 	}
 	prog := collection.Programs[fixture.entry]
 	if prog == nil {
@@ -481,19 +549,18 @@ func runCuratedStdlibAuditFixture(t *testing.T, fixture stdlibAuditFixture, sym,
 		gotRet, runErr := testenv.ProgramRun(t, prog, opts)
 		if runErr != nil {
 			internal.RecordStdlibAuditRun(t, "error")
-			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
-			t.Fatalf("BPF_PROG_RUN(%s): %v", fixture.entry, runErr)
+			t.Errorf("BPF_PROG_RUN(%s): %v", fixture.entry, runErr)
+			return "diverged", "other"
 		}
 		internal.RecordStdlibAuditRun(t, "returned")
 		if gotRet != wantRet || len(opts.DataOut) < len(wantOut) || !bytes.Equal(opts.DataOut[:len(wantOut)], wantOut) {
 			testenv.RecordGoParity(t, false)
-			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "diverged", "other")
-			t.Fatalf("differential parity divergence in %s/%s (%s): ruraq=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
+			t.Errorf("differential parity divergence in %s/%s (%s): ruraq=(ret=%d, out=%x), gc=(ret=%d, out=%x)",
 				fixture.pkg, sym, fixture.entry, gotRet, opts.DataOut[:min(len(opts.DataOut), len(wantOut))], wantRet, wantOut)
+			return "diverged", "other"
 		}
 	}
 	testenv.RecordGoParity(t, true)
-	testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, mode, "verified", "")
 	return "verified", ""
 }
 
@@ -509,7 +576,8 @@ func TestStdlibAuditParity(t *testing.T) {
 		sym := strings.Join(fixture.symbols, ",")
 		t.Run(fixture.pkg+"/"+sym, func(t *testing.T) {
 			t.Parallel()
-			runCuratedStdlibAuditFixture(t, fixture, sym, "ssa", kernelEnabled)
+			outcome, reason := runCuratedStdlibAuditFixture(t, fixture, sym, kernelEnabled)
+			testenv.RecordStdlibAuditSymbol(t, fixture.pkg, sym, "ssa", outcome, reason)
 		})
 	}
 }
@@ -731,12 +799,12 @@ func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, err
 		return nil, nil, false, nil
 	}
 
-	probeKey := stdlibProbeCacheKey(path, name, fn)
+	probeKey := stdlibProbeCacheKey(path, name, fn, xdpSrc)
 	if cachedObj, hit := testenv.ReadCachedELF(probeKey); hit {
 		return cachedObj, nil, true, nil
 	}
-	if cachedErr, hit := testenv.ReadCachedCompileError(probeKey); hit {
-		return nil, errors.New(cachedErr), true, nil
+	if cachedErr, hit := readStdlibCompileError(probeKey); hit {
+		return nil, cachedErr, true, nil
 	}
 	if testenv.StdlibCacheOnly() {
 		return nil, nil, true, fmt.Errorf("%w for %s.%s", errMissingStdlibCache, path, name)
@@ -804,57 +872,109 @@ func compileSyntheticStdlibProbe(path, name string, fn *types.Func) ([]byte, err
 		break
 	}
 	if built && lastErr != nil {
-		_ = testenv.WriteCachedCompileError(probeKey, lastErr.Error())
+		_ = writeStdlibCompileError(probeKey, lastErr)
 	}
 	return nil, lastErr, built, nil
 }
 
-func runSyntheticStdlibAuditProbe(t *testing.T, path, name, mode string, fn *types.Func, kernelEnabled bool) (outcome, reason string) {
+func runSyntheticStdlibAuditProbe(t *testing.T, path, name string, fn *types.Func, kernelEnabled bool) (outcome, reason string) {
 	t.Helper()
 	obj, err, ok, cacheErr := compileSyntheticStdlibProbe(path, name, fn)
 	if cacheErr != nil {
 		t.Fatalf("%v", cacheErr)
 	}
 	if !ok {
-		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "untested", "probe_unsupported")
 		return "untested", "probe_unsupported"
 	}
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
-		o, r := internal.ClassifyStdlibAuditError(err)
-		testenv.RecordStdlibAuditSymbol(t, path, name, mode, o, r)
-		return o, r
+		return internal.ClassifyStdlibAuditError(err)
 	}
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+	if err == nil && spec.Programs["Probe"] == nil {
+		err = errors.New("compiled ELF missing program Probe")
+	}
 	if err != nil {
 		internal.RecordStdlibAuditCompiler(t, "rejected", 0)
 		internal.RecordStdlibAuditError(t, "compiler.error", err.Error())
-		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiler_gap", "other")
 		return "compiler_gap", "other"
 	}
-	insns := 0
-	if progSpec := spec.Programs["Probe"]; progSpec != nil {
-		insns = len(progSpec.Instructions)
-	}
-	internal.RecordStdlibAuditCompiler(t, "compiled", insns)
+	internal.RecordStdlibAuditCompiler(t, "compiled", len(spec.Programs["Probe"].Instructions))
 
 	if !kernelEnabled {
 		internal.RecordStdlibAuditCapability(t)
-		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "no_kernel")
 		return "compiled_only", "no_kernel"
 	}
 	if err := testenv.VerifyXDPObject(t, obj, "Probe"); err != nil {
 		internal.RecordStdlibAuditError(t, "verifier.error", err.Error())
 		if errors.Is(err, ebpf.ErrNotSupported) {
-			testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "kernel_unsupported")
 			return "compiled_only", "kernel_unsupported"
 		}
-		testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "verifier_rejected")
 		return "compiled_only", "verifier_rejected"
 	}
-	testenv.RecordStdlibAuditSymbol(t, path, name, mode, "compiled_only", "probe_only")
-	return "compiled_only", "probe_only"
+	return "verifier_accepted", "probe_only"
+}
+
+// Only count subtests that actually run. A -run filter can select a subset of
+// the symbols discovered in the package scopes.
+type stdlibAuditCounts struct {
+	mu       sync.Mutex
+	packages map[string]bool
+	summary  testenv.StdlibAuditSummary
+}
+
+func (c *stdlibAuditCounts) count(t *testing.T, pkg, outcome string) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.packages == nil {
+		c.packages = make(map[string]bool)
+	}
+	if !c.packages[pkg] {
+		c.packages[pkg] = true
+		c.summary.Packages++
+	}
+	c.summary.Symbols++
+	switch outcome {
+	case "verified":
+		c.summary.Verified++
+	case "verifier_accepted":
+		c.summary.VerifierAccepted++
+	case "compiled_only":
+		c.summary.CompiledOnly++
+	case "diverged":
+		c.summary.Diverged++
+	case "out_of_scope":
+		c.summary.OutOfScope++
+	case "compiler_gap":
+		c.summary.CompilerGap++
+	case "untested":
+		c.summary.Untested++
+	case "panic":
+		c.summary.Panics++
+	default:
+		t.Errorf("unrecognized stdlib audit outcome %q", outcome)
+	}
+}
+
+func TestStdlibAuditCounts(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectStdlibAudit)
+	var counts stdlibAuditCounts
+	counts.count(t, "cmp", "verified")
+	counts.count(t, "net/netip", "verifier_accepted")
+	counts.count(t, "net/netip", "verifier_accepted")
+	counts.count(t, "net/netip", "compiled_only")
+	for _, outcome := range []string{"compiler_gap", "out_of_scope", "diverged", "panic", "untested"} {
+		counts.count(t, "bytes", outcome)
+	}
+	want := testenv.StdlibAuditSummary{
+		Packages: 3, Symbols: 9, Verified: 1, VerifierAccepted: 2, CompiledOnly: 1,
+		CompilerGap: 1, OutOfScope: 1, Diverged: 1, Panics: 1, Untested: 1,
+	}
+	if counts.summary != want {
+		t.Errorf("stdlib summary = %+v, want %+v", counts.summary, want)
+	}
 }
 
 func TestStdlibAudit(t *testing.T) {
@@ -882,18 +1002,7 @@ func TestStdlibAudit(t *testing.T) {
 		}
 	}
 
-	var (
-		pkgCount     atomic.Int64
-		symCount     atomic.Int64
-		verified     atomic.Int64
-		compiledOnly atomic.Int64
-		diverged     atomic.Int64
-		outOfScope   atomic.Int64
-		compilerGap  atomic.Int64
-		untested     atomic.Int64
-		panics       atomic.Int64
-	)
-
+	var counts stdlibAuditCounts
 	t.Cleanup(func() {
 		kernelRelease := os.Getenv("RURAQ_KERNEL_RELEASE")
 		if kernelRelease == "" && kernelEnabled {
@@ -901,25 +1010,17 @@ func TestStdlibAudit(t *testing.T) {
 				kernelRelease = rel
 			}
 		}
-		internal.RecordStdlibAuditSummary(t, testenv.StdlibAuditSummary{
-			GoVersion:     runtime.Version(),
-			KernelEnabled: kernelEnabled,
-			KernelRelease: kernelRelease,
-			BuildCommit:   os.Getenv("RURAQ_BUILD_COMMIT"),
-			CIRunID:       os.Getenv("RURAQ_CI_RUN_ID"),
-			CIRunURL:      os.Getenv("RURAQ_CI_RUN_URL"),
-			Packages:      pkgCount.Load(),
-			Symbols:       symCount.Load(),
-			Verified:      verified.Load(),
-			CompiledOnly:  compiledOnly.Load(),
-			Diverged:      diverged.Load(),
-			OutOfScope:    outOfScope.Load(),
-			CompilerGap:   compilerGap.Load(),
-			Untested:      untested.Load(),
-			Panics:        panics.Load(),
-		})
+		s := counts.summary
+		s.GoVersion = runtime.Version()
+		s.KernelEnabled = kernelEnabled
+		s.KernelRelease = kernelRelease
+		s.BuildCommit = os.Getenv("RURAQ_BUILD_COMMIT")
+		s.CIRunID = os.Getenv("RURAQ_CI_RUN_ID")
+		s.CIRunURL = os.Getenv("RURAQ_CI_RUN_URL")
+		internal.RecordStdlibAuditSummary(t, s)
 	})
 
+	foundSymbols := false
 	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].PkgPath < pkgs[j].PkgPath })
 	for _, pkg := range pkgs {
 		if pkg == nil || pkg.Types == nil || pkg.Types.Scope() == nil {
@@ -931,8 +1032,6 @@ func TestStdlibAudit(t *testing.T) {
 			strings.HasPrefix(path, "vendor/") || strings.Contains(path, "/vendor/") {
 			continue
 		}
-		pkgCount.Add(1)
-
 		scope := pkg.Types.Scope()
 		for _, name := range scope.Names() {
 			obj := scope.Lookup(name)
@@ -945,61 +1044,36 @@ func TestStdlibAudit(t *testing.T) {
 			if !isFunc && !isCurated {
 				continue
 			}
-			symCount.Add(1)
+			foundSymbols = true
 
 			t.Run(key, func(t *testing.T) {
 				t.Parallel()
-				mode := internal.StdlibAuditMode(path, obj)
+				// A fatal harness error can stop a subtest before it returns
+				// a result. Still emit exactly one row and count it as untested.
+				mode, outcome, reason := "ssa", "untested", "other"
 				defer func() {
 					if r := recover(); r != nil {
-						panics.Add(1)
-						testenv.RecordStdlibAuditSymbol(t, path, name, mode, "panic", "other")
-						t.Fatalf("compiler panic auditing %s: %v", key, r)
+						outcome, reason = "panic", "other"
+						t.Errorf("compiler panic auditing %s: %v", key, r)
 					}
+					testenv.RecordStdlibAuditSymbol(t, path, name, mode, outcome, reason)
+					counts.count(t, path, outcome)
 				}()
 
-				if isCurated {
-					outcome, _ := runCuratedStdlibAuditFixture(t, fixture, name, mode, kernelEnabled)
-					switch outcome {
-					case "verified":
-						verified.Add(1)
-					case "compiled_only":
-						compiledOnly.Add(1)
-					case "diverged":
-						diverged.Add(1)
-					case "compiler_gap":
-						compilerGap.Add(1)
-					case "out_of_scope":
-						outOfScope.Add(1)
-					}
-					return
-				}
-
-				if !internal.ClassifyStdlibFunc(path, fn) {
-					outOfScope.Add(1)
-					testenv.RecordStdlibAuditSymbol(t, path, name, mode, "out_of_scope", "signature")
-					return
-				}
-				outcome, reason := runSyntheticStdlibAuditProbe(t, path, name, mode, fn, kernelEnabled)
-				switch outcome {
-				case "compiled_only":
-					if reason == "probe_only" {
-						verified.Add(1)
-					} else {
-						compiledOnly.Add(1)
-					}
-				case "out_of_scope":
-					outOfScope.Add(1)
-				case "compiler_gap":
-					compilerGap.Add(1)
+				mode = internal.StdlibAuditMode(path, obj)
+				switch {
+				case isCurated:
+					outcome, reason = runCuratedStdlibAuditFixture(t, fixture, name, kernelEnabled)
+				case !internal.ClassifyStdlibFunc(path, fn):
+					outcome, reason = "out_of_scope", "signature"
 				default:
-					untested.Add(1)
+					outcome, reason = runSyntheticStdlibAuditProbe(t, path, name, fn, kernelEnabled)
 				}
 			})
 		}
 	}
-	if symCount.Load() == 0 {
-		t.Fatalf("stdlib audit found no symbols in %d packages", pkgCount.Load())
+	if !foundSymbols {
+		t.Fatalf("stdlib audit found no symbols in %d packages", len(pkgs))
 	}
 }
 
@@ -1027,6 +1101,9 @@ func TestStdlibAuditContractDiscovery(t *testing.T) {
 		{"math", "Float32bits", "contract"},
 		{"math", "Abs", "ssa"},
 		{"math/cmplx", "Conj", "ssa"},
+		{"net/netip", "MustParseAddr", "contract"},
+		{"net/netip", "MustParsePrefix", "contract"},
+		{"net/netip", "MustParseAddrPort", "contract"},
 		{"strings", "HasPrefix", "ssa"},
 	}
 

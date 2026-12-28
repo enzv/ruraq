@@ -63,6 +63,7 @@ type testCase struct {
 	wantErrCode diag.Code
 	fn          any
 	verify      func(t *testing.T, col *ebpf.Collection, raw []byte)
+	checkInsns  func(t *testing.T, insns asm.Instructions)
 
 	inputs      []any
 	randomWords int
@@ -114,7 +115,7 @@ func compileParityELF(t testing.TB, source, entry string, kind ebpf.ProgramType,
 		enableBTF = opts.EnableBTF
 		enableCORE = opts.EnableCORE
 	}
-	useDiskCache := opts == nil || (opts.KernelBTF == nil && len(opts.Overlay) == 0 && len(opts.BuildTags) == 0)
+	useDiskCache := opts == nil || (opts.KernelBTF == nil && opts.ProbedFeatures == (isa.ProbedFeatures{}) && len(opts.Overlay) == 0 && len(opts.BuildTags) == 0)
 	var key string
 	if useDiskCache {
 		key = testenv.ELFCacheKey(source, entry, kind, license, section, enableBTF, enableCORE)
@@ -822,6 +823,9 @@ func runCases(t *testing.T, cases []testCase) {
 			testenv.RecordCollection(t, spec)
 			if spec.Programs[tc.entry] == nil {
 				t.Fatalf("compiled ELF missing program %q", tc.entry)
+			}
+			if tc.checkInsns != nil {
+				tc.checkInsns(t, spec.Programs[tc.entry].Instructions)
 			}
 
 			inputs := make([]any, 0, len(tc.inputs)+32)
@@ -6194,7 +6198,7 @@ func kernelTestObject(t *testing.T, artifact kernelProgramArtifact, options *int
 			effectiveOptions.KernelBTF = kernelBTF
 		}
 	}
-	useCache := !testenv.VMProfilesEnabled() && effectiveOptions.KernelBTF == nil
+	useCache := !testenv.VMProfilesEnabled() && effectiveOptions.KernelBTF == nil && effectiveOptions.ProbedFeatures == (isa.ProbedFeatures{})
 	if useCache {
 		key := kernelELFCacheKey(artifact, &effectiveOptions)
 		if cached, ok := testenv.ReadCachedELF(key); ok {
@@ -7799,6 +7803,47 @@ func TestPacketsXDPAdjustHeadTail(t *testing.T) {
 			inputs:  []any{pkt},
 		},
 	})
+}
+
+func TestPacketsXDPFragmentResize(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectProgramXDP)
+	testenv.RequireKernel(t)
+	if err := features.HaveProgramHelper(ebpf.XDP, asm.FnXdpGetBuffLen); errors.Is(err, ebpf.ErrNotSupported) {
+		testenv.SkipUnsupported(t, "xdp_get_buff_len", "kernel lacks bpf_xdp_get_buff_len: %v", err)
+	} else if err != nil {
+		t.Fatalf("probe bpf_xdp_get_buff_len: %v", err)
+	}
+	// BPF_PROG_TEST_RUN puts the bytes beyond the linear XDP head in fragments.
+	pkt := make([]byte, 9000)
+	for i := range pkt {
+		pkt[i] = byte(i)
+	}
+	for _, tc := range []struct {
+		entry string
+		fn    func(*ruraq.XDP) ruraq.Verdict
+	}{
+		{"XDPDataFirst64", fixtures.XDPDataFirst64},
+		{"XDPDataPrefixSlice", fixtures.XDPDataPrefixSlice},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			col, err := kernelTestCollection(t, "internal/testdata/network.go", tc.entry, ebpf.XDP, &internal.Options{Section: "xdp.frags"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ret, out, err := testenv.ProgramTest(t, col.Programs[tc.entry], pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := &ruraq.XDP{Data: slices.Clone(pkt)}
+			wantRet := xdpVerdictABI(tc.fn(want))
+			if ret != wantRet || len(out) != len(want.Data) {
+				t.Fatalf("verdict=%d len=%d, want verdict=%d len=%d", ret, len(out), wantRet, len(want.Data))
+			}
+			if !bytes.Equal(out, want.Data) {
+				t.Fatalf("packet = %x, want %x", out, want.Data)
+			}
+		})
+	}
 }
 
 // loadKernelKptrPackage loads a package ELF with one BTF handle shared by its
@@ -11989,6 +12034,100 @@ func TestUnwindRecoverClosedChannelSend(t *testing.T) {
 	}
 }
 
+// Probe each family separately so a partial backport never authorizes a
+// different instruction or a verifier rule.
+func probeCPUv4(t *testing.T) isa.ProbedFeatures {
+	t.Helper()
+	var supported isa.ProbedFeatures
+	for _, tc := range []struct {
+		name string
+		flag *bool
+		want int32
+		code asm.Instructions
+	}{
+		{"MOVSX", &supported.HasMOVSX, -1, asm.Instructions{
+			asm.Mov.Imm(asm.R2, 0xff),
+			asm.MovSX8.Reg(asm.R2, asm.R2),
+			asm.RSh.Imm(asm.R2, 48),
+			asm.MovSX16.Reg(asm.R2, asm.R2),
+			asm.RSh.Imm(asm.R2, 32),
+			asm.MovSX32.Reg(asm.R2, asm.R2),
+		}},
+		{"MEMSX", &supported.HasMEMSX, -3, asm.Instructions{
+			asm.StoreImm(asm.R10, -8, -1, asm.DWord),
+			asm.LoadMemSX(asm.R2, asm.R10, -8, asm.Byte),
+			asm.LoadMemSX(asm.R3, asm.R10, -8, asm.Half),
+			asm.Add.Reg(asm.R2, asm.R3),
+			asm.LoadMemSX(asm.R3, asm.R10, -8, asm.Word),
+			asm.Add.Reg(asm.R2, asm.R3),
+		}},
+		{"BSWAP", &supported.HasBSWAP, 0x3412, asm.Instructions{
+			asm.Mov.Imm(asm.R2, 0x1234),
+			asm.BSwap(asm.R2, asm.Half),
+			asm.BSwap(asm.R2, asm.Word),
+			asm.BSwap(asm.R2, asm.DWord),
+			asm.RSh.Imm(asm.R2, 32),
+		}},
+		{"SDIV", &supported.HasSDIV, -1, asm.Instructions{
+			asm.Mov.Imm(asm.R2, -101),
+			asm.Mov.Imm(asm.R3, 3),
+			asm.SDiv.Reg(asm.R2, asm.R3),
+			asm.Mov.Imm(asm.R3, 5),
+			asm.SMod.Reg(asm.R2, asm.R3),
+			asm.Mov.Imm(asm.R3, 2),
+			asm.SDiv.Reg32(asm.R2, asm.R3),
+			asm.SMod.Reg32(asm.R2, asm.R3),
+			asm.LSh.Imm(asm.R2, 32),
+			asm.ArSh.Imm(asm.R2, 32),
+		}},
+		{"GOTOL", &supported.HasGOTOL, 1, asm.Instructions{
+			asm.Mov.Imm(asm.R2, 1),
+			asm.JEq.Imm(asm.R2, 0, "alt"),
+			asm.LongJump("check"),
+			asm.Mov.Imm(asm.R2, 0).WithSymbol("alt"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &ebpf.ProgramSpec{
+				Type:    ebpf.XDP,
+				License: "GPL",
+				Instructions: append(tc.code,
+					asm.JEq.Imm(asm.R2, tc.want, "pass").WithSymbol("check"),
+					asm.Mov.Imm(asm.R0, 1),
+					asm.Return(),
+					asm.Mov.Imm(asm.R0, 2).WithSymbol("pass"),
+					asm.Return(),
+				),
+			}
+			prog := requireProbeLoad(t, tc.name, spec)
+			ret, _, err := testenv.ProgramTest(t, prog, make([]byte, 64))
+			if err != nil {
+				t.Fatalf("run %s probe: %v", tc.name, err)
+			}
+			if ret != testenv.XDPPass {
+				testenv.SkipUnsupported(t, tc.name, "%s accepted but did not produce %d", tc.name, tc.want)
+			}
+			*tc.flag = true
+		})
+	}
+	return supported
+}
+
+// Only interpret EINVAL as unsupported on these fixed, independent probes.
+// A rejection of the compiler's output must fail the test.
+func requireProbeLoad(t *testing.T, name string, spec *ebpf.ProgramSpec) *ebpf.Program {
+	t.Helper()
+	prog, err := ebpf.NewProgram(spec)
+	if err != nil {
+		if errors.Is(err, ebpf.ErrNotSupported) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+			testenv.SkipUnsupported(t, name, "%s probe unsupported: %v", name, err)
+		}
+		t.Fatalf("load %s probe: %+v", name, err)
+	}
+	t.Cleanup(func() { _ = prog.Close() })
+	return prog
+}
+
 func TestCPUv4Parity(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectIntegers)
 	t.Parallel()
@@ -12004,20 +12143,94 @@ func TestCPUv4Parity(t *testing.T) {
 		return p
 	}
 
-	runCases(t, []testCase{
-		{
-			name:   "SignedArithAndSwap",
-			source: "testdata/numeric.go",
-			entry:  "CPUv4ArithAndSwap",
-			fn:     fixtures.CPUv4ArithAndSwap,
+	run := func(name string, probed isa.ProbedFeatures) {
+		runCases(t, []testCase{{
+			name:    name,
+			source:  "testdata/numeric.go",
+			entry:   "CPUv4ArithAndSwap",
+			fn:      fixtures.CPUv4ArithAndSwap,
+			options: &internal.Options{License: "GPL", ProbedFeatures: probed},
+			checkInsns: func(t *testing.T, insns asm.Instructions) {
+				internal.CheckCPUv4Arith(t, insns, probed)
+			},
 			inputs: []any{
 				makePkt(-5, -1000, -17, 5, -1000000000003, 7),
 				makePkt(-128, -32768, math.MinInt32, -1, math.MinInt64, -1),
 				makePkt(127, 32767, 100, -3, 999999999999, -11),
 				makePkt(1, 2, 3, 0, 4, 5),
 			},
+		}})
+	}
+	run("SignedArithAndSwap", isa.ProbedFeatures{})
+	v4 := isa.ProbedFeatures{HasMOVSX: true, HasMEMSX: true, HasBSWAP: true, HasSDIV: true, HasGOTOL: true}
+	if testenv.KernelEnabled() {
+		probed := probeCPUv4(t)
+		if probed != v4 {
+			// This fixture uses signed conversions, byte swaps and signed
+			// arithmetic. GOTOL or MEMSX alone would repeat the portable ELF.
+			if probed.HasMOVSX || probed.HasBSWAP || probed.HasSDIV {
+				run("PartialCPUv4", probed)
+			}
+			t.Run("CPUv4", func(t *testing.T) {
+				testenv.SkipUnsupported(t, "CPUv4", "incomplete CPUv4 probe results: %+v", probed)
+			})
+			return
+		}
+	}
+	run("CPUv4", v4)
+}
+
+func TestSleepableSpinLock(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectGoMaps)
+	testenv.RequireKernel(t)
+	u32 := &btf.Int{Name: "u32", Size: 4}
+	m, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type:       ebpf.Array,
+		MaxEntries: 1,
+		KeySize:    4,
+		Key:        u32,
+		ValueSize:  8,
+		Value: &btf.Struct{Name: "locked", Size: 8, Members: []btf.Member{
+			{Name: "lock", Type: &btf.Struct{Name: "bpf_spin_lock", Size: 4, Members: []btf.Member{{Name: "val", Type: u32}}}},
+			{Name: "data", Type: u32, Offset: 32},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("create spin-lock probe array: %v", err)
+	}
+	defer m.Close()
+	requireProbeLoad(t, "sleepable-spin-lock", &ebpf.ProgramSpec{
+		Type:    ebpf.Syscall,
+		Flags:   unix.BPF_F_SLEEPABLE,
+		License: "GPL",
+		Instructions: asm.Instructions{
+			asm.LoadMapPtr(asm.R1, m.FD()),
+			asm.StoreImm(asm.R10, -4, 0, asm.Word),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.JEq.Imm(asm.R0, 0, "done"),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.Mov.Reg(asm.R1, asm.R6),
+			asm.FnSpinLock.Call(),
+			asm.Mov.Reg(asm.R1, asm.R6),
+			asm.FnSpinUnlock.Call(),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("done"),
+			asm.Return(),
 		},
 	})
+	const entry = "SpinLockSleepable"
+	obj, err := testCompileObject("testdata/maps.go", entry, ebpf.Syscall, &internal.Options{
+		License:        "GPL",
+		EnableBTF:      true,
+		ProbedFeatures: isa.ProbedFeatures{HasSleepableSpinLock: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testenv.LoadCollectionFromELF(t, entry, obj, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats}); err != nil {
+		t.Fatalf("load %s: %s", entry, testenv.FormatKernelLoadError(err))
+	}
 }
 
 func TestMapElemCountAndCgroupID(t *testing.T) {
@@ -12284,6 +12497,36 @@ func TestNetworkTCNetnsAndDynptrSlice(t *testing.T) {
 	})
 }
 
+// Older kernels can reject an unknown attach type or sleepable flag with
+// EINVAL. Require the same rejection from a trivial program with the same
+// load attributes before treating a generated program's EINVAL as a skip.
+func tracingControlUnsupported(t *testing.T, object []byte, entry string) bool {
+	t.Helper()
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(object))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := spec.Programs[entry]
+	if p == nil {
+		t.Fatalf("missing tracing program %s", entry)
+	}
+	control, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+		Type: p.Type, AttachType: p.AttachType, AttachTo: p.AttachTo,
+		Flags: p.Flags, License: p.License,
+		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()},
+	})
+	if err == nil {
+		control.Close()
+		return false
+	}
+	if errors.Is(err, unix.EINVAL) || errors.Is(err, ebpf.ErrNotSupported) {
+		t.Logf("control for %s: %v", p.SectionName, err)
+		return true
+	}
+	t.Errorf("load control for %s: %v", p.SectionName, err)
+	return false
+}
+
 func TestTracingExtendedSectionsAndHelpers(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectProgramTracing)
 	t.Parallel()
@@ -12293,32 +12536,34 @@ func TestTracingExtendedSectionsAndHelpers(t *testing.T) {
 		testenv.SkipUnavailable(t, "kernel BTF unavailable: %v", err)
 	}
 	target := isa.TargetForBTF(hostBTF)
+	compiler := internal.NewCompiler("ruraq.dev")
+	defer compiler.ReleaseSSA()
 
 	for _, tc := range []struct {
-		name      string
-		entry     string
-		kind      ebpf.ProgramType
-		section   string
-		supported bool
+		name         string
+		entry        string
+		kind         ebpf.ProgramType
+		section      string
+		prerequisite *bool
 	}{
-		{name: "TracingFuncArgCount", entry: "TracingFuncArgCount", kind: ebpf.Tracing, section: "fentry/bpf_fentry_test1", supported: target.HasBPFLoop},
-		{name: "RawTracepointCookie", entry: "RawTracepointCookieRead", kind: ebpf.RawTracepoint, section: "raw_tp/sys_enter", supported: target.HasSessionProbe},
-		{name: "KprobeSession", entry: "KprobeSessionHook", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", supported: target.HasSessionProbe},
-		{name: "UprobeSession", entry: "UprobeSessionHook", kind: ebpf.Kprobe, section: "uprobe.session/libc.so.6:malloc", supported: target.HasLoadAcqStoreRel},
-		{name: "UprobeMultiSleepable", entry: "UprobeMultiSleepableHook", kind: ebpf.Kprobe, section: "uprobe.multi.s/libc.so.6:malloc", supported: target.HasSessionProbe},
-		{name: "UretprobeMultiSleepable", entry: "UretprobeMultiSleepableHook", kind: ebpf.Kprobe, section: "uretprobe.multi.s/libc.so.6:malloc", supported: target.HasSessionProbe},
-		{name: "Fsession", entry: "FsessionHook", kind: ebpf.Tracing, section: "fsession/bpf_fentry_test1", supported: target.HasImplicitArgs},
-		{name: "FentryMulti", entry: "FentryMultiHook", kind: ebpf.Tracing, section: "fentry.multi/bpf_fentry_test1", supported: target.HasImplicitArgs},
-		{name: "FexitMulti", entry: "FexitMultiHook", kind: ebpf.Tracing, section: "fexit.multi/bpf_fentry_test1", supported: target.HasImplicitArgs},
-		{name: "FsessionMulti", entry: "FsessionMultiHook", kind: ebpf.Tracing, section: "fsession.multi/bpf_fentry_test1", supported: target.HasImplicitArgs},
-		{name: "TracepointSleepable", entry: "TracepointSleepableHook", kind: ebpf.TracePoint, section: "tracepoint.s/sched/sched_switch", supported: target.HasImplicitArgs},
-		{name: "RawTracepointSleepable", entry: "RawTracepointSleepableHook", kind: ebpf.RawTracepoint, section: "raw_tp.s/sys_enter", supported: target.HasImplicitArgs},
+		{name: "TracingFuncArgCount", entry: "TracingFuncArgCount", kind: ebpf.Tracing, section: "fentry/bpf_fentry_test1", prerequisite: &target.HasBPFLoop},
+		{name: "RawTracepointCookie", entry: "RawTracepointCookieRead", kind: ebpf.RawTracepoint, section: "raw_tp/sys_enter", prerequisite: &target.HasSessionProbe},
+		{name: "KprobeSession", entry: "KprobeSessionHook", kind: ebpf.Kprobe, section: "kprobe.session/bpf_fentry_test1", prerequisite: &target.HasSessionProbe},
+		{name: "UprobeSession", entry: "UprobeSessionHook", kind: ebpf.Kprobe, section: "uprobe.session/libc.so.6:malloc", prerequisite: &target.HasLoadAcqStoreRel},
+		{name: "UprobeMultiSleepable", entry: "UprobeMultiSleepableHook", kind: ebpf.Kprobe, section: "uprobe.multi.s/libc.so.6:malloc", prerequisite: &target.HasSessionProbe},
+		{name: "UretprobeMultiSleepable", entry: "UretprobeMultiSleepableHook", kind: ebpf.Kprobe, section: "uretprobe.multi.s/libc.so.6:malloc", prerequisite: &target.HasSessionProbe},
+		{name: "Fsession", entry: "FsessionHook", kind: ebpf.Tracing, section: "fsession/bpf_fentry_test1"},
+		{name: "FentryMulti", entry: "FentryMultiHook", kind: ebpf.Tracing, section: "fentry.multi/bpf_fentry_test1"},
+		{name: "FexitMulti", entry: "FexitMultiHook", kind: ebpf.Tracing, section: "fexit.multi/bpf_fentry_test1"},
+		{name: "FsessionMulti", entry: "FsessionMultiHook", kind: ebpf.Tracing, section: "fsession.multi/bpf_fentry_test1"},
+		{name: "TracepointSleepable", entry: "TracepointSleepableHook", kind: ebpf.TracePoint, section: "tracepoint.s/sched/sched_switch"},
+		{name: "RawTracepointSleepable", entry: "RawTracepointSleepableHook", kind: ebpf.RawTracepoint, section: "raw_tp.s/sys_enter"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.supported {
+			if tc.prerequisite != nil && !*tc.prerequisite {
 				testenv.SkipUnavailable(t, "target kernel lacks capability for %s", tc.name)
 			}
-			elfBytes, err := testCompileObject("testdata/tracing.go", tc.entry, tc.kind, &internal.Options{
+			elfBytes, err := compiler.CompileObject("testdata/tracing.go", tc.entry, tc.kind, &internal.Options{
 				License:   "GPL",
 				Section:   tc.section,
 				EnableBTF: true,
@@ -12328,7 +12573,8 @@ func TestTracingExtendedSectionsAndHelpers(t *testing.T) {
 				t.Fatalf("CompileObject(%s): %v", tc.entry, err)
 			}
 			if _, err := testenv.LoadCollectionFromELF(t, tc.entry, elfBytes, ebpf.ProgramOptions{LogLevel: ebpf.LogLevelStats}); err != nil {
-				if errors.Is(err, ebpf.ErrNotSupported) {
+				if errors.Is(err, ebpf.ErrNotSupported) ||
+					(tc.prerequisite == nil && errors.Is(err, unix.EINVAL) && tracingControlUnsupported(t, elfBytes, tc.entry)) {
 					testenv.SkipUnsupported(t, tc.name, "%s unsupported by running kernel: %v", tc.name, err)
 				}
 				t.Fatalf("load %s:\n%s", tc.entry, testenv.FormatKernelLoadError(err))

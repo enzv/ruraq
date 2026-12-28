@@ -616,7 +616,7 @@ func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, mode, outcome, reason strin
 	t.Attr("stdlib.symbol", sym)
 	t.Attr("stdlib.mode", mode)
 	t.Attr("stdlib.outcome", outcome)
-	t.Attr("stdlib.status", stdlibAuditStatus(outcome, reason))
+	t.Attr("stdlib.status", stdlibAuditStatus(outcome))
 	if reason != "" {
 		clean := strings.Join(strings.Fields(reason), " ")
 		if runes := []rune(clean); len(runes) > 160 {
@@ -628,19 +628,12 @@ func RecordStdlibAuditSymbol(t *testing.T, pkg, sym, mode, outcome, reason strin
 	}
 }
 
-func stdlibAuditStatus(outcome, reason string) string {
+func stdlibAuditStatus(outcome string) string {
 	switch outcome {
-	case "verified":
-		return "verified"
+	case "verified", "verifier_accepted":
+		return outcome
 	case "compiled_only":
-		switch reason {
-		case "probe_only":
-			return "verified"
-		case "verifier_rejected":
-			return "gap"
-		default:
-			return "compiled"
-		}
+		return "compiled"
 	case "compiler_gap", "diverged", "panic", "untested":
 		return "gap"
 	default:
@@ -695,21 +688,22 @@ func RecordStdlibAuditRun(t *testing.T, outcome string) {
 
 // StdlibAuditSummary aggregates counts for a stdlib audit sweep.
 type StdlibAuditSummary struct {
-	GoVersion     string
-	KernelEnabled bool
-	KernelRelease string
-	BuildCommit   string
-	CIRunID       string
-	CIRunURL      string
-	Packages      int64
-	Symbols       int64
-	Verified      int64
-	CompiledOnly  int64
-	Diverged      int64
-	OutOfScope    int64
-	CompilerGap   int64
-	Untested      int64
-	Panics        int64
+	GoVersion        string
+	KernelEnabled    bool
+	KernelRelease    string
+	BuildCommit      string
+	CIRunID          string
+	CIRunURL         string
+	Packages         int64
+	Symbols          int64
+	Verified         int64
+	VerifierAccepted int64
+	CompiledOnly     int64
+	Diverged         int64
+	OutOfScope       int64
+	CompilerGap      int64
+	Untested         int64
+	Panics           int64
 }
 
 // RecordStdlibAuditSummary records summary counts for a stdlib audit sweep.
@@ -736,6 +730,7 @@ func RecordStdlibAuditSummary(t *testing.T, s StdlibAuditSummary) {
 	t.Attr("stdlib.audit.packages", strconv.FormatInt(s.Packages, 10))
 	t.Attr("stdlib.audit.symbols", strconv.FormatInt(s.Symbols, 10))
 	t.Attr("stdlib.audit.verified", strconv.FormatInt(s.Verified, 10))
+	t.Attr("stdlib.audit.verifier_accepted", strconv.FormatInt(s.VerifierAccepted, 10))
 	t.Attr("stdlib.audit.compiled_only", strconv.FormatInt(s.CompiledOnly, 10))
 	t.Attr("stdlib.audit.diverged", strconv.FormatInt(s.Diverged, 10))
 	t.Attr("stdlib.audit.out_of_scope", strconv.FormatInt(s.OutOfScope, 10))

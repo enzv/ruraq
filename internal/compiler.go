@@ -258,6 +258,9 @@ type Options struct {
 	// KernelBTF supplies explicit reference BTF for kernel types, hook prototypes,
 	// and target-specific native call ABIs.
 	KernelBTF *btf.Spec
+	// ProbedFeatures supplies independent evidence for the target of this
+	// compilation. The compiler never probes the running kernel for these.
+	ProbedFeatures isa.ProbedFeatures
 	// Overlay supplies in-memory file replacements for package loading.
 	Overlay map[string][]byte
 }
@@ -368,6 +371,7 @@ func (compiler *Compiler) compileProgramObject(path, entry string, contract prog
 		EnableCORE:     opts.EnableCORE,
 		ImplicitMapBTF: true,
 		CollectMetrics: collectMetrics,
+		ProbedFeatures: opts.ProbedFeatures,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -739,6 +743,7 @@ type CompileRequest struct {
 	EnableCORE     bool
 	ImplicitMapBTF bool
 	CollectMetrics bool
+	ProbedFeatures isa.ProbedFeatures
 }
 
 func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
@@ -756,6 +761,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	}
 	kind := contract.kind
 	target := isa.TargetForBTF(contract.kernelBTF)
+	target.ProbedFeatures = req.ProbedFeatures
 	if contract.kind == ebpf.Extension {
 		if err := check.ValidateFreplaceTargetIR(contract.mirContract()); err != nil {
 			return nil, err
@@ -2378,7 +2384,7 @@ func buildProgramContracts() []programContract {
 			flags |= bpfFlagSleepable
 		}
 		if s.Flags&mir.ContractXDPFrags != 0 {
-			flags |= bpfFlagXDPHasFrags
+			flags |= mir.BPFFlagXDPHasFrags
 		}
 		opaque := s.Flags&mir.ContractOpaqueCtx != 0
 		c := programContract{
@@ -4656,6 +4662,7 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 			IncludeBTF:     includeBTF || isLibrary,
 			EnableCORE:     opts.EnableCORE,
 			ImplicitMapBTF: true,
+			ProbedFeatures: opts.ProbedFeatures,
 		})
 		if err != nil {
 			return CompiledPackage{}, 0, diag.WrapPackage(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile %s.%s", pkg.Root.PkgPath, name), err)
@@ -4783,6 +4790,7 @@ func (compiler *Compiler) compileSingleLoadedPackage(pkg *loader.CompiledPkg, pk
 				IncludeBTF:     true,
 				EnableCORE:     opts.EnableCORE,
 				ImplicitMapBTF: true,
+				ProbedFeatures: opts.ProbedFeatures,
 			})
 			if err != nil {
 				return CompiledPackage{}, 0, diag.WrapPackage(pkg.Root.PkgPath, fmt.Sprintf("ruraq: compile BTF for %s.%s", pkg.Root.PkgPath, candidate.function.Name()), err)
@@ -5732,8 +5740,6 @@ type coreRelocation = obj.CORERelocation
 type kernelProjection = obj.KernelProjection
 
 const bpfFlagSleepable uint32 = 0x10
-
-const bpfFlagXDPHasFrags uint32 = 0x20
 
 func toObjMapDescriptor(r mapResource, spec *ebpf.MapSpec) obj.MapDescriptor {
 	var inner *obj.MapDescriptor

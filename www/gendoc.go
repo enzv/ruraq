@@ -1251,10 +1251,12 @@ type goTestEvent struct {
 }
 
 type stdlibKernel struct {
-	Version         string `json:"version"`
-	Short           string `json:"short"`
-	RawPath         string `json:"rawPath"`
-	VerifiedSymbols int    `json:"verifiedSymbols"`
+	Version                 string `json:"version"`
+	Short                   string `json:"short"`
+	RawPath                 string `json:"rawPath"`
+	VerifiedSymbols         int    `json:"verifiedSymbols"`
+	VerifierAcceptedSymbols int    `json:"verifierAcceptedSymbols"`
+	CompiledSymbols         int    `json:"compiledSymbols"`
 }
 
 type stdlibDoc struct {
@@ -1273,36 +1275,43 @@ type stdlibDoc struct {
 }
 
 type stdlibSummary struct {
-	TotalPackages      int `json:"totalPackages"`
-	SupportedPackages  int `json:"supportedPackages"`
-	PartialPackages    int `json:"partialPackages"`
-	TotalSymbols       int `json:"totalSymbols"`
-	VerifiedSymbols    int `json:"verifiedSymbols"`
-	CompiledSymbols    int `json:"compiledSymbols"`
-	GapSymbols         int `json:"gapSymbols"`
-	UnsupportedSymbols int `json:"unsupportedSymbols"`
-	FailedSymbols      int `json:"failedSymbols,omitempty"`
+	TotalPackages           int `json:"totalPackages"`
+	SupportedPackages       int `json:"supportedPackages"`
+	PartialPackages         int `json:"partialPackages"`
+	TotalSymbols            int `json:"totalSymbols"`
+	VerifiedSymbols         int `json:"verifiedSymbols"`
+	VerifierAcceptedSymbols int `json:"verifierAcceptedSymbols"`
+	PartialSymbols          int `json:"partialSymbols"`
+	CompiledSymbols         int `json:"compiledSymbols"`
+	GapSymbols              int `json:"gapSymbols"`
+	UnsupportedSymbols      int `json:"unsupportedSymbols"`
+	FailedSymbols           int `json:"failedSymbols,omitempty"`
 }
 
 type stdlibPackage struct {
-	Path           string         `json:"path"`
-	Mode           string         `json:"mode"`
-	Status         string         `json:"status"`
-	Verified       int            `json:"verified"`
-	Compiled       int            `json:"compiled"`
-	Gaps           int            `json:"gaps"`
-	Unsupported    int            `json:"unsupported"`
-	KernelVerified map[string]int `json:"kernelVerified,omitempty"`
-	Symbols        []stdlibSymbol `json:"symbols"`
+	Path                   string         `json:"path"`
+	Mode                   string         `json:"mode"`
+	Status                 string         `json:"status"`
+	Verified               int            `json:"verified"`
+	VerifierAccepted       int            `json:"verifierAccepted"`
+	Partial                int            `json:"partial"`
+	Compiled               int            `json:"compiled"`
+	Gaps                   int            `json:"gaps"`
+	Unsupported            int            `json:"unsupported"`
+	KernelVerified         map[string]int `json:"kernelVerified,omitempty"`
+	KernelVerifierAccepted map[string]int `json:"kernelVerifierAccepted,omitempty"`
+	KernelCompiled         map[string]int `json:"kernelCompiled,omitempty"`
+	Symbols                []stdlibSymbol `json:"symbols"`
 }
 
 type stdlibSymbol struct {
-	Name         string            `json:"name"`
-	Mode         string            `json:"mode"`
-	Status       string            `json:"status"`
-	Instructions int               `json:"instructions,omitempty"`
-	Reason       string            `json:"reason,omitempty"`
-	Kernels      map[string]string `json:"kernels,omitempty"`
+	Name          string            `json:"name"`
+	Mode          string            `json:"mode"`
+	Status        string            `json:"status"`
+	Instructions  int               `json:"instructions,omitempty"`
+	Reason        string            `json:"reason,omitempty"`
+	Kernels       map[string]string `json:"kernels,omitempty"`
+	KernelReasons map[string]string `json:"kernelReasons,omitempty"`
 }
 
 func generateStdlibData(_, www string, require bool) error {
@@ -1415,16 +1424,7 @@ func mergeStdlibAudits(docs []stdlibDoc, versions, rawPaths []string) stdlibDoc 
 		Packages:  []stdlibPackage{},
 	}
 
-	type mergedSym struct {
-		name        string
-		mode        string
-		insns       int
-		kernels     map[string]string
-		gapReason   string
-		unsupReason string
-	}
-
-	byPkg := make(map[string]map[string]*mergedSym)
+	byPkg := make(map[string]map[string]*stdlibSymbol)
 	var failedSymbols int
 
 	for i, d := range docs {
@@ -1449,51 +1449,53 @@ func mergeStdlibAudits(docs []stdlibDoc, versions, rawPaths []string) stdlibDoc 
 		if d.GeneratedAt != "" {
 			merged.GeneratedAt = d.GeneratedAt
 		}
-		if d.Summary != nil {
-			failedSymbols += d.Summary.FailedSymbols
-		}
+		failedSymbols += d.Summary.FailedSymbols
 
-		verifiedInKernel := 0
 		for _, pkg := range d.Packages {
 			symsByName := byPkg[pkg.Path]
 			if symsByName == nil {
-				symsByName = make(map[string]*mergedSym)
+				symsByName = make(map[string]*stdlibSymbol)
 				byPkg[pkg.Path] = symsByName
 			}
 			for _, sym := range pkg.Symbols {
-				if sym.Status == "verified" {
-					verifiedInKernel++
-				}
 				acc := symsByName[sym.Name]
 				if acc == nil {
-					acc = &mergedSym{
-						name:    sym.Name,
-						mode:    "ssa",
-						kernels: make(map[string]string, len(versions)),
+					acc = &stdlibSymbol{
+						Name:    sym.Name,
+						Mode:    sym.Mode,
+						Status:  sym.Status,
+						Reason:  sym.Reason,
+						Kernels: make(map[string]string, len(versions)),
 					}
 					symsByName[sym.Name] = acc
 				}
 				if sym.Mode == "contract" {
-					acc.mode = "contract"
+					acc.Mode = "contract"
 				}
-				if sym.Instructions > acc.insns {
-					acc.insns = sym.Instructions
+				acc.Instructions = max(acc.Instructions, sym.Instructions)
+				acc.Kernels[ver] = sym.Status
+				if sym.Reason != "" {
+					if acc.KernelReasons == nil {
+						acc.KernelReasons = make(map[string]string)
+					}
+					acc.KernelReasons[ver] = sym.Reason
 				}
-				acc.kernels[ver] = sym.Status
-				if sym.Status == "gap" && sym.Reason != "" && acc.gapReason == "" {
-					acc.gapReason = sym.Reason
+				if acc.Status != sym.Status {
+					acc.Status = "partial"
 				}
-				if sym.Status == "unsupported" && sym.Reason != "" && acc.unsupReason == "" {
-					acc.unsupReason = sym.Reason
+				if acc.Reason != sym.Reason {
+					acc.Reason = ""
 				}
 			}
 		}
 
 		merged.Kernels = append(merged.Kernels, stdlibKernel{
-			Version:         ver,
-			Short:           shortKernelVersion(ver),
-			RawPath:         rawPath,
-			VerifiedSymbols: verifiedInKernel,
+			Version:                 ver,
+			Short:                   shortKernelVersion(ver),
+			RawPath:                 rawPath,
+			VerifiedSymbols:         d.Summary.VerifiedSymbols,
+			VerifierAcceptedSymbols: d.Summary.VerifierAcceptedSymbols,
+			CompiledSymbols:         d.Summary.CompiledSymbols,
 		})
 	}
 
@@ -1511,56 +1513,17 @@ func mergeStdlibAudits(docs []stdlibDoc, versions, rawPaths []string) stdlibDoc 
 	for _, pkgPath := range pkgPaths {
 		symsByName := byPkg[pkgPath]
 		syms := make([]stdlibSymbol, 0, len(symsByName))
-		kernelVerified := make(map[string]int, len(versions))
-		for _, ver := range versions {
-			kernelVerified[ver] = 0
+		for _, sym := range symsByName {
+			// Missing observations must not promote a symbol to verified
+			// across the whole matrix.
+			if len(sym.Kernels) != len(versions) {
+				sym.Status = "partial"
+				sym.Reason = ""
+			}
+			syms = append(syms, *sym)
 		}
 
-		for _, acc := range symsByName {
-			var hasGap, hasVerified, hasCompiled, hasUnsupported bool
-			for _, ver := range versions {
-				st, ok := acc.kernels[ver]
-				if !ok {
-					continue
-				}
-				switch st {
-				case "gap":
-					hasGap = true
-				case "verified":
-					hasVerified = true
-					kernelVerified[ver]++
-				case "compiled":
-					hasCompiled = true
-				default:
-					hasUnsupported = true
-				}
-			}
-
-			var status, reason string
-			switch {
-			case hasGap:
-				status = "gap"
-				reason = acc.gapReason
-			case hasVerified && !hasUnsupported:
-				status = "verified"
-			case hasCompiled && !hasVerified:
-				status = "compiled"
-			default:
-				status = "unsupported"
-				reason = acc.unsupReason
-			}
-
-			syms = append(syms, stdlibSymbol{
-				Name:         acc.name,
-				Mode:         acc.mode,
-				Status:       status,
-				Instructions: acc.insns,
-				Reason:       reason,
-				Kernels:      acc.kernels,
-			})
-		}
-
-		p := buildStdlibPackage(pkgPath, syms, kernelVerified)
+		p := buildStdlibPackage(pkgPath, syms, versions)
 		accumulateStdlibSummary(summary, p)
 		merged.Packages = append(merged.Packages, p)
 	}
@@ -1702,7 +1665,7 @@ func parseStdlibAudit(r io.Reader) (stdlibDoc, error) {
 		}
 		status := normalizeStdlibStatus(st.status, st.outcome, st.reason)
 		var reason string
-		if status == "gap" || status == "unsupported" {
+		if status == "gap" || status == "unsupported" || status == "compiled" {
 			reason = compactReason(st.reason)
 			if reason == "" {
 				reason = compactReason(st.errMsg)
@@ -1734,7 +1697,7 @@ func parseStdlibAudit(r io.Reader) (stdlibDoc, error) {
 	return doc, nil
 }
 
-func buildStdlibPackage(pkgPath string, syms []stdlibSymbol, kernelVerified map[string]int) stdlibPackage {
+func buildStdlibPackage(pkgPath string, syms []stdlibSymbol, versions []string) stdlibPackage {
 	sort.Slice(syms, func(i, j int) bool {
 		if syms[i].Name != syms[j].Name {
 			return syms[i].Name < syms[j].Name
@@ -1745,38 +1708,45 @@ func buildStdlibPackage(pkgPath string, syms []stdlibSymbol, kernelVerified map[
 		return syms[i].Mode < syms[j].Mode
 	})
 
-	p := stdlibPackage{
-		Path:           pkgPath,
-		Mode:           "ssa",
-		KernelVerified: kernelVerified,
-		Symbols:        syms,
+	p := stdlibPackage{Path: pkgPath, Mode: "ssa", Symbols: syms}
+	if len(versions) > 0 {
+		p.KernelVerified = make(map[string]int, len(versions))
+		p.KernelVerifierAccepted = make(map[string]int, len(versions))
+		p.KernelCompiled = make(map[string]int, len(versions))
 	}
 	for _, s := range syms {
 		if s.Mode == "contract" {
 			p.Mode = "contract"
 		}
+		if p.Status == "" {
+			p.Status = s.Status
+		} else if p.Status != s.Status {
+			p.Status = "partial"
+		}
+		for ver, status := range s.Kernels {
+			switch status {
+			case "verified":
+				p.KernelVerified[ver]++
+			case "verifier_accepted":
+				p.KernelVerifierAccepted[ver]++
+			case "compiled":
+				p.KernelCompiled[ver]++
+			}
+		}
 		switch s.Status {
 		case "verified":
 			p.Verified++
+		case "verifier_accepted":
+			p.VerifierAccepted++
 		case "compiled":
 			p.Compiled++
+		case "partial":
+			p.Partial++
 		case "gap":
 			p.Gaps++
 		default:
 			p.Unsupported++
 		}
-	}
-	compiling := p.Verified + p.Compiled
-	nonCompiling := p.Gaps + p.Unsupported
-	switch {
-	case compiling == 0:
-		p.Status = "unsupported"
-	case nonCompiling > 0:
-		p.Status = "partial"
-	case p.Compiled > 0:
-		p.Status = "compiled"
-	default:
-		p.Status = "verified"
 	}
 	return p
 }
@@ -1784,37 +1754,38 @@ func buildStdlibPackage(pkgPath string, syms []stdlibSymbol, kernelVerified map[
 func accumulateStdlibSummary(summary *stdlibSummary, p stdlibPackage) {
 	summary.TotalPackages++
 	switch p.Status {
-	case "verified", "compiled":
+	case "verified", "verifier_accepted", "compiled":
 		summary.SupportedPackages++
 	case "partial":
 		summary.PartialPackages++
 	}
 	summary.TotalSymbols += len(p.Symbols)
 	summary.VerifiedSymbols += p.Verified
+	summary.VerifierAcceptedSymbols += p.VerifierAccepted
+	summary.PartialSymbols += p.Partial
 	summary.CompiledSymbols += p.Compiled
 	summary.GapSymbols += p.Gaps
 	summary.UnsupportedSymbols += p.Unsupported
 }
 
 func normalizeStdlibStatus(status, outcome, reason string) string {
-	switch status {
-	case "verified", "compiled", "gap", "unsupported":
-		return status
-	}
+	// Derive the display status from the recorded outcome and reason.
 	switch outcome {
-	case "verified":
-		return "verified"
+	case "verified", "verifier_accepted":
+		return outcome
 	case "compiled_only":
-		switch reason {
-		case "probe_only":
-			return "verified"
-		case "verifier_rejected":
-			return "gap"
-		default:
-			return "compiled"
+		if reason == "probe_only" {
+			return "verifier_accepted"
 		}
+		return "compiled"
 	case "compiler_gap", "diverged", "panic", "untested":
 		return "gap"
+	case "out_of_scope":
+		return "unsupported"
+	}
+	switch status {
+	case "verified", "verifier_accepted", "compiled", "gap":
+		return status
 	default:
 		return "unsupported"
 	}
