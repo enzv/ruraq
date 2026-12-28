@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/tools/go/packages"
 
 	"ruraq.dev"
 	"ruraq.dev/internal"
@@ -862,9 +863,16 @@ func TestStdlibAudit(t *testing.T) {
 	}
 	kernelEnabled := os.Getenv("RURAQ_KERNEL_TESTS") == "1"
 
-	pkgs, err := loader.ListLoadedPackages(".", []string{"std"}, []string{"purego"}, nil, "ruraq.dev")
+	// The BPF loader substitutes empty scopes for non-BPF roots. The audit
+	// needs exported types from every standard library package.
+	cfg := loader.PackageConfig(".", []string{"purego"}, nil)
+	cfg.Mode = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps | packages.NeedTypes
+	pkgs, err := packages.Load(cfg, "std")
 	if err != nil {
-		t.Fatalf("loader.ListLoadedPackages(std): %v", err)
+		t.Fatalf("load std: %v", err)
+	}
+	if err := loader.CollectUnconditionalPackageErrors(pkgs); err != nil {
+		t.Fatalf("load std: %v", err)
 	}
 
 	curatedByKey := make(map[string]stdlibAuditFixture)
@@ -989,6 +997,9 @@ func TestStdlibAudit(t *testing.T) {
 				}
 			})
 		}
+	}
+	if symCount.Load() == 0 {
+		t.Fatalf("stdlib audit found no symbols in %d packages", pkgCount.Load())
 	}
 }
 
