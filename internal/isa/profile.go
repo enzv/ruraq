@@ -558,7 +558,7 @@ func TargetForBTF(spec *btf.Spec) Target {
 	t.HasDynptrSkbMeta = hasName("bpf_dynptr_from_skb_meta")
 	t.HasXDPPullData = hasName("bpf_xdp_pull_data")
 	t.HasXDPRXMetadata = hasName("bpf_xdp_metadata_rx_timestamp") && hasName("bpf_xdp_metadata_rx_hash") && hasName("bpf_xdp_metadata_rx_vlan_tag")
-	t.HasSockAddrSetSunPath = hasName("bpf_sock_addr_set_sun_path")
+	t.HasSockAddrSetSunPath = hasName("bpf_sock_addr_set_sun_path") && hasEnumValue(spec, "bpf_attach_type", "BPF_CGROUP_UNIX_CONNECT")
 	t.HasMapElemCount = hasName("bpf_map_sum_elem_count")
 	t.HasBPFThrow = hasName("bpf_throw")
 	t.HasSessionProbe = hasName("bpf_session_is_return") || hasName("bpf_session_cookie")

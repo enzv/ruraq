@@ -12362,7 +12362,7 @@ func TestContextAndKfuncHelpers(t *testing.T) {
 		{name: "XDPPullData", source: "testdata/network.go", entry: "XDPPullData", kind: ebpf.XDP, section: "xdp.frags", supported: target.HasXDPPullData},
 		{name: "ObjectsTaskVPIDAndReadUser", source: "testdata/objects.go", entry: "ObjectsTaskVPIDAndReadUser", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_task_from_vpid"}},
 		{name: "ObjectsTaskUnderCgroup", source: "testdata/objects.go", entry: "ObjectsTaskUnderCgroup", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_task_from_vpid", "bpf_cgroup_from_id", "bpf_task_under_cgroup"}},
-		{name: "ObjectsCgroupLifecycle", source: "testdata/objects.go", entry: "ObjectsCgroupLifecycle", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_cgroup_from_id"}},
+		{name: "ObjectsCgroupLifecycle", source: "testdata/objects.go", entry: "ObjectsCgroupLifecycle", kind: ebpf.Syscall, supported: target.HasGlobalArgTags, requiredKfuncs: []string{"bpf_cgroup_from_id"}},
 		{name: "AsyncTaskSignal", source: "testdata/async.go", entry: "AsyncTaskSignal", kind: ebpf.Syscall, supported: true, requiredKfuncs: []string{"bpf_task_from_vpid", "bpf_send_signal_task"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
