@@ -201,6 +201,13 @@ func forEachImplicitUse(function *FunctionIR, analysis *functionAnalysis, instru
 	if function == nil || instruction == nil {
 		return
 	}
+	if analysis != nil && instruction.Operation == IROpSelect {
+		if plan := planRingSend(function, instruction, analysis.Sizes); plan != nil {
+			for _, field := range plan.fields {
+				visit(field.store.Args[1])
+			}
+		}
+	}
 	if analysis != nil {
 		if instruction.ID != NoValue {
 			if view, ok := analysisPacketViewForIR(analysis, instruction.ID); ok && view.root != NoValue && view.root != instruction.ID {

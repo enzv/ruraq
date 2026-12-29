@@ -1993,9 +1993,6 @@ func calleeHasLocalStructReceiverIR(module *mir.Module, caller, callee *mir.Func
 	if callee == nil || callee.Signature == nil || callee.Signature.Recv() == nil || len(callee.Params) == 0 {
 		return false
 	}
-	if module != nil && module.Entry != nil && callee.PkgPath == module.Entry.PkgPath {
-		return false
-	}
 	rp := callee.Value(callee.Params[0])
 	if rp == nil || rp.Type == nil {
 		return false
@@ -2004,8 +2001,21 @@ func calleeHasLocalStructReceiverIR(module *mir.Module, caller, callee *mir.Func
 	if !ok {
 		return false
 	}
-	if _, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); !ok {
+	structure, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct)
+	if !ok {
 		return false
+	}
+	if module != nil && module.Entry != nil && callee.PkgPath == module.Entry.PkgPath {
+		// Inline local fixed-buffer writers without changing other root ABI choices.
+		buffer := false
+		for i := range structure.NumFields() {
+			if array, ok := types.Unalias(structure.Field(i).Type()).Underlying().(*types.Array); ok && isByteType(array.Elem()) {
+				buffer = true
+			}
+		}
+		if !buffer {
+			return false
+		}
 	}
 	if call == nil || call.Call == nil || len(call.Call.Args) == 0 {
 		return false

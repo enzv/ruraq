@@ -13705,3 +13705,78 @@ func TestObjectsGraphAndRefcount(t *testing.T) {
 		})
 	}
 }
+
+func TestBPFMapsRingPayload(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectMapRingBuffer)
+	testenv.RequireKernel(t)
+	for _, entry := range []string{"RingPayloadSend", "RingPayloadReused", "RingWordsSend"} {
+		t.Run(entry, func(t *testing.T) {
+			coll, err := kernelTestCollection(t, "internal/testdata/maps.go", entry, ebpf.XDP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, want := "RingPayloads", make([]byte, 48)
+			binary.NativeEndian.PutUint64(want[16:], 3)
+			binary.NativeEndian.PutUint32(want[24:], 4)
+			binary.NativeEndian.PutUint32(want[28:], 5)
+			copy(want[32:], "task")
+			if entry == "RingPayloadSend" {
+				binary.NativeEndian.PutUint64(want, 1)
+			}
+			if entry == "RingWordsSend" {
+				name, want = "RingWords", make([]byte, 16)
+				for i := range 2 {
+					want[8*i] = byte(2*i + 1)
+					binary.NativeEndian.PutUint32(want[8*i+4:], uint32(2*i+2))
+				}
+			}
+			reader, err := ringbuf.NewReader(coll.Maps[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			run := func() uint32 {
+				t.Helper()
+				action, _, err := testenv.ProgramTest(t, coll.Programs[entry], make([]byte, 64))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return action
+			}
+			if action := run(); action != testenv.XDPPass {
+				t.Fatalf("action=%d", action)
+			}
+			reader.SetDeadline(time.Now().Add(time.Second))
+			record, err := reader.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(record.RawSample, want) {
+				t.Fatalf("record=%x want=%x", record.RawSample, want)
+			}
+			if entry == "RingPayloadSend" {
+				var mutated uint64
+				if err := coll.Maps["RingSendState"].Lookup(uint32(1), &mutated); err != nil {
+					t.Fatal(err)
+				}
+				if mutated != 'x' {
+					t.Fatalf("comm=%d, want x", mutated)
+				}
+				attempts := uint64(1)
+				for attempts < 200 {
+					attempts++
+					if run() == testenv.XDPDrop {
+						break
+					}
+				}
+				var effects uint64
+				if err := coll.Maps["RingSendState"].Lookup(uint32(0), &effects); err != nil {
+					t.Fatal(err)
+				}
+				if attempts == 200 || effects != attempts {
+					t.Fatalf("attempts=%d RHS effects=%d", attempts, effects)
+				}
+			}
+		})
+	}
+}

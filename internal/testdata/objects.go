@@ -865,3 +865,14 @@ func ObjectsRefcountAcquire(_ *ruraq.Syscall) error {
 	}
 	return nil
 }
+
+func TaskCommLargeFrame(ctx *ruraq.Syscall, task *ruraq.Task) error {
+	comm, err := task.Comm()
+	if err != nil {
+		return syscall.EIO
+	}
+	var buf [400]byte
+	copy(buf[:], comm[:])
+	TaskPID[0] = uint32(buf[0])
+	return nil
+}

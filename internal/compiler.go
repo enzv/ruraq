@@ -1039,7 +1039,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	scratchpads, err := check.PlanLargeLocalScratchpads(moduleIR, allowMaps, checkEscapeHooks())
+	scratchpads, err := check.PlanLargeLocalScratchpads(moduleIR, allowMaps && !contract.isSleepable(), checkEscapeHooks())
 	if err != nil {
 		return nil, err
 	}
@@ -1526,6 +1526,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		functionInstructions, err := backend.Lower()
 		if err != nil {
 			return nil, withCallPathIR(callPathsIR[functionIR], packageSources, compiler.sourcePackagePath, err)
+		}
+		if contract.isSleepable() && len(scratchpads.Functions) != 0 {
+			return nil, FormatError("ruraq: sleepable programs cannot use shared per-CPU scratchpads")
 		}
 		maxFrameBytes := backend.FrameBytes()
 		if index == 0 && sessionPlan != nil {
@@ -5554,7 +5557,9 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 	}
 	for index := range result.dataSections {
 		oldName := result.dataSections[index].Name
-		if mir.IsGlobalDataSection(oldName) {
+		// A literal-only pool is private to this entry. Named Go globals
+		// retain their shared section and load-time variable identity.
+		if mir.IsGlobalDataSection(oldName) && (oldName != ".rodata" || len(result.dataSections[index].Variables) != 0) {
 			continue
 		}
 		newName := oldName + "." + strings.TrimSuffix(strings.Trim(prefix, "_"), "_")

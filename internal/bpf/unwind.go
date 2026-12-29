@@ -4,9 +4,11 @@
 package bpf
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"slices"
 	"sort"
@@ -1760,6 +1762,7 @@ func (b *backend) lowerDialUDDIR(call *InstructionIR) error {
 
 	b.mark(doCreate)
 	b.emit(
+		asm.StoreImm(asm.R10, errOutOff, 0, asm.DWord),
 		asm.StoreImm(asm.R10, optsOff+int16(layout.optsTypeOff), linuxSockDgram, asm.Byte),
 		asm.StoreImm(asm.R10, optsOff+int16(layout.optsProtocolOff), linuxIPProtoUDP, asm.Byte),
 		asm.StoreImm(asm.R10, optsOff+int16(layout.optsReservedOff), 0, asm.Byte),
@@ -3683,6 +3686,134 @@ func (b *backend) lowerChannelValueLoad(instruction *InstructionIR) bool {
 	return false
 }
 
+// ringSendPlan forwards private initializer values, preserving their original
+// evaluation even when reserve fails. Unknown aliases keep the normal copy.
+type ringSendPlan struct {
+	fields  []ringField
+	omitted map[*InstructionIR]bool
+}
+
+type ringField struct {
+	offset int64
+	store  *InstructionIR
+}
+
+func planRingSend(fn *FunctionIR, sel *InstructionIR, sizes types.Sizes) *ringSendPlan {
+	if sizes == nil || sel.Select == nil || sel.Select.Blocking || len(sel.Select.States) != 1 {
+		return nil
+	}
+	state := sel.Select.States[0]
+	channel := fn.Value(state.Chan)
+	if channel == nil || state.Dir != types.SendOnly {
+		return nil
+	}
+	ch, ok := types.Unalias(channel.Type).Underlying().(*types.Chan)
+	if !ok || ch.Dir() != types.SendOnly {
+		return nil
+	}
+	plan := &ringSendPlan{omitted: make(map[*InstructionIR]bool)}
+	if !plan.collect(fn, fn.Value(state.Send), sel, 0, sizes) {
+		return nil
+	}
+	return plan
+}
+
+func (p *ringSendPlan) collect(fn *FunctionIR, v *ValueIR, consumer *InstructionIR, offset int64, sizes types.Sizes) bool {
+	if v == nil || !isAggregateType(v.Type) || sizes.Sizeof(v.Type) > 32767 || v.Def == nil || v.Def.Operation != IROpUnOp || v.Def.Token != token.MUL || len(v.Def.Args) != 1 || len(v.Users) != 1 || v.Users[0] != consumer {
+		return false
+	}
+	load := v.Def
+	ptr := fn.Value(load.Args[0])
+	if ptr == nil || ptr.Def == nil || ptr.Def.Operation != IROpAlloc || ptr.Def.Block != consumer.Block || load.Block != consumer.Block {
+		return false
+	}
+	block := consumer.Block.Instructions
+	before := func(a, b *InstructionIR) bool { return slices.Index(block, a) < slices.Index(block, b) }
+	if !before(ptr.Def, load) || !before(load, consumer) {
+		return false
+	}
+	omitted := []*InstructionIR{ptr.Def, load}
+	var fields []ringField
+	for _, use := range ptr.Users {
+		if use == load {
+			continue
+		}
+		if use.Block != consumer.Block {
+			return false
+		}
+		field := ringField{store: use}
+		if use.Operation == IROpFieldAddr || use.Operation == IROpIndexAddr {
+			address := fn.Value(use.ID)
+			ref := (mir.RegionResolver{Sizes: sizes}).Reference(fn, use.ID)
+			if address == nil || len(address.Users) != 1 || !ref.Range.OffsetKnown || len(ref.Regions) != 1 || ref.Regions[0].OwnerID != ptr.ID {
+				return false
+			}
+			field.offset, field.store = ref.Range.Offset, address.Users[0]
+			omitted = append(omitted, use)
+		}
+		store := field.store
+		address := use.ID
+		if store == use {
+			address = ptr.ID
+		}
+		if store.Operation != IROpStore || len(store.Args) != 2 || store.Args[0] != address || store.Block != consumer.Block || !before(ptr.Def, store) || !before(store, load) {
+			return false
+		}
+		fields = append(fields, field)
+		omitted = append(omitted, store)
+	}
+	slices.SortFunc(fields, func(a, b ringField) int { return cmp.Compare(a.offset, b.offset) })
+	end := int64(0)
+	for _, field := range fields {
+		value := fn.Value(field.store.Args[1])
+		if value == nil || field.offset < end {
+			return false
+		}
+		end = field.offset + sizes.Sizeof(value.Type)
+		if end > sizes.Sizeof(v.Type) {
+			return false
+		}
+	}
+	for _, field := range fields {
+		value := fn.Value(field.store.Args[1])
+		if sizes.Sizeof(value.Type) == 0 {
+			continue
+		}
+		field.offset += offset
+		if !p.collect(fn, value, field.store, field.offset, sizes) {
+			p.fields = append(p.fields, field)
+		}
+	}
+	for _, in := range omitted {
+		p.omitted[in] = true
+	}
+	return true
+}
+
+func (b *backend) emitRingFields(plan *ringSendPlan, size int) error {
+	offset := 0
+	for _, field := range plan.fields {
+		if err := b.zeroMemoryAt(asm.R1, offset, int(field.offset)-offset, 1); err != nil {
+			return err
+		}
+		value := b.irFunction.Value(field.store.Args[1])
+		if err := b.loadIR(value.ID, asm.R2); err != nil {
+			return err
+		}
+		if isScalar(value.Type) {
+			b.emit(asm.StoreMem(asm.R1, int16(field.offset), asm.R2, asmSize(int(b.sizes.Sizeof(value.Type)))))
+		} else {
+			b.emit(asm.Add.Imm(asm.R1, int32(field.offset)))
+			if err := b.copyMemory(value.Type, asm.R2, asm.R1); err != nil {
+				return err
+			}
+			b.emit(asm.Sub.Imm(asm.R1, int32(field.offset)))
+		}
+		offset = int(field.offset + b.sizes.Sizeof(value.Type))
+	}
+	return b.zeroMemoryAt(asm.R1, offset, size-offset, 1)
+}
+
 // lowerRingSend uses the select case index to report a full ring. No
 // reservation survives a branch out of this instruction.
 func (b *backend) lowerRingSend(sel *InstructionIR, r mapResource) error {
@@ -3694,13 +3825,19 @@ func (b *backend) lowerRingSend(sel *InstructionIR, r mapResource) error {
 	if sel.Select == nil || len(sel.Select.States) != 1 {
 		return FormatError("ring buffer has no single select communication state")
 	}
-	if err := b.loadIR(sel.Select.States[0].Send, asm.R2); err != nil {
-		return err
-	}
-	if isScalar(r.ValueType) {
-		b.emit(asm.StoreMem(asm.R1, 0, asm.R2, asmSize(r.ValueSize)))
-	} else if err := b.copyMemory(r.ValueType, asm.R2, asm.R1); err != nil {
-		return err
+	if plan := b.ringSends[sel]; plan != nil {
+		if err := b.emitRingFields(plan, int(r.ValueSize)); err != nil {
+			return err
+		}
+	} else {
+		if err := b.loadIR(sel.Select.States[0].Send, asm.R2); err != nil {
+			return err
+		}
+		if isScalar(r.ValueType) {
+			b.emit(asm.StoreMem(asm.R1, 0, asm.R2, asmSize(r.ValueSize)))
+		} else if err := b.copyMemory(r.ValueType, asm.R2, asm.R1); err != nil {
+			return err
+		}
 	}
 	b.emit(asm.Mov.Imm(asm.R2, 0), kernelHelperInstruction(asm.FnRingbufSubmit))
 	if err := b.setSelectResult(sel, 0, 0); err != nil {

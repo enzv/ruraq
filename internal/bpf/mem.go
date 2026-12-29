@@ -2021,7 +2021,7 @@ func (b *backend) storeIR(id ValueID, register asm.Register) error {
 		b.emit(asm.StoreMem(asm.R10, offset, register, asm.DWord))
 		return nil
 	}
-	if len(value.Users) == 0 && (isScalar(value.Type) || isPointerType(value.Type)) {
+	if len(value.Users) == 0 && (isScalar(value.Type) || isPointerType(value.Type) || isErrorType(value.Type)) {
 		return nil
 	}
 	return FormatError("IR value %d has no backend register or stack slot", id)

@@ -831,6 +831,8 @@ type backend struct {
 	abiVerdictValues        map[ValueID]bool
 	stackPopSlots           map[*InstructionIR]int16
 	callSymbolsIR           map[*FunctionIR]string
+	ringSends               map[*InstructionIR]*ringSendPlan
+	ringOmitted             map[*InstructionIR]bool
 	mapResources            map[string]mapResource
 	channels                *channelCompilation
 	slog                    *slogCompilation
@@ -1039,7 +1041,8 @@ func (b *backend) tupleSlotsForIR(instruction *InstructionIR) (pointer, err int1
 	if !ok {
 		return 0, 0, false
 	}
-	return pointer, b.tupleErrSlotsIR[instruction], true
+	errorSlot, hasError := b.tupleErrSlotsIR[instruction]
+	return pointer, errorSlot, hasError
 }
 
 func (b *backend) allocateValueSlotIR(value *ValueIR) (int16, error) {
@@ -1718,13 +1721,30 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			b.channelLocalStorageIR[instruction] = localStorage{offset: offset, size: storageSize}
 		}
 	}
+	b.ringSends = make(map[*InstructionIR]*ringSendPlan)
+	b.ringOmitted = make(map[*InstructionIR]bool)
+	for _, block := range functionIR.Blocks {
+		for _, in := range block.Instructions {
+			if in.Operation != IROpSelect {
+				continue
+			}
+			if resource, ok := b.mapResourceForInstructionIR(in); ok && resource.Kind == ebpf.RingBuf {
+				if plan := planRingSend(functionIR, in, sizes); plan != nil {
+					b.ringSends[in] = plan
+					for omitted := range plan.omitted {
+						b.ringOmitted[omitted] = true
+					}
+				}
+			}
+		}
+	}
 	// Plan instruction storage in MIR order. Source nodes are looked up only
 	// for allocation helpers that have not yet moved to typed IR inputs.
 	for _, blockIR := range b.irFunction.Blocks {
 		label := b.newLabel("block")
 		b.labelsIR[blockIR] = label
 		for _, instructionIR := range blockIR.Instructions {
-			if b.analysis.OmittedRangeInstrsIR[instructionIR] {
+			if b.analysis.OmittedRangeInstrsIR[instructionIR] || b.ringOmitted[instructionIR] {
 				continue
 			}
 			if instructionIR.Operation == IROpCall && goMaps != nil && persistentHandlesIR(goMaps.persistent, instructionIR) {
@@ -2460,7 +2480,11 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.slicePhiScratchIR[instructionIR] = sliceDescriptorScratch{length: scratchLength, capacity: scratchCapacity}
 				}
 			}
-			resultStorageAllocated := false
+			_, _, resultStorageAllocated := b.tupleSlotsForIR(instructionIR)
+			if instructionIR.Operation == IROpCall && instructionIR.Call != nil && isCurrentCommIntrinsic(instructionIR.Call.StaticExt, b.packagePath) {
+				// Comm's dedicated tuple is reserved below, not a Go ABI result frame.
+				resultStorageAllocated = true
+			}
 			isFoldedOnceValCall := false
 			if instructionIR.Operation == IROpCall && b.globals != nil {
 				_, _, isFoldedOnceValCall = mir.FoldedOnceValueCallForInst(b.irFunction, instructionIR, b.globals)
@@ -2787,7 +2811,7 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 			if instruction == nil || instruction.ID == NoValue {
 				continue
 			}
-			if b.analysis != nil && b.analysis.OmittedRangeInstrsIR[instruction] {
+			if b.ringOmitted[instruction] || b.analysis != nil && b.analysis.OmittedRangeInstrsIR[instruction] {
 				continue
 			}
 			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.OmittedIR[instruction] {
@@ -2824,6 +2848,9 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 					}
 				}
 			case IROpCall:
+				if _, _, intrinsicTuple := b.tupleSlotsForIR(instruction); intrinsicTuple {
+					continue
+				}
 				if sig := callSignatureIR(b.irFunction, instruction); sig != nil &&
 					sig.Results().Len() == 0 && !isDebugPrint(instruction) {
 					continue
@@ -2964,7 +2991,7 @@ func (b *backend) storeValueIR(id ValueID, register asm.Register) error {
 		b.emit(asm.StoreMem(asm.R10, offset, register, asm.DWord))
 		return nil
 	}
-	if len(value.Users) == 0 && (isScalar(value.Type) || isPointerType(value.Type)) {
+	if len(value.Users) == 0 && (isScalar(value.Type) || isPointerType(value.Type) || isErrorType(value.Type)) {
 		return nil
 	}
 	return FormatError("IR value %d has no backend register or stack slot", id)
@@ -2974,7 +3001,7 @@ func (b *backend) canSkipDeadValueSlotIR(inst *InstructionIR, value *ValueIR) bo
 	if inst == nil || value == nil || len(value.Users) != 0 {
 		return false
 	}
-	if !isScalar(value.Type) && !isPointerType(value.Type) {
+	if !isScalar(value.Type) && !isPointerType(value.Type) && !isErrorType(value.Type) {
 		return false
 	}
 	switch inst.Operation {
@@ -5032,6 +5059,9 @@ func (b *backend) exactConvertedByteSliceElementAddressIR(address *ValueIR) bool
 func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionIR) error {
 	if instructionIR == nil {
 		return FormatError("cannot lower a missing IR instruction")
+	}
+	if b.ringOmitted[instructionIR] {
+		return nil
 	}
 	if b.goMaps != nil && persistentHandlesIR(b.goMaps.persistent, instructionIR) {
 		return b.lowerResourceInstructionIR(instructionIR)
@@ -9926,7 +9956,7 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 	}
 	for _, block := range b.irFunction.Blocks {
 		for _, instruction := range block.Instructions {
-			if b.analysis.OmittedRangeInstrsIR[instruction] || instruction.ID == NoValue {
+			if b.ringOmitted[instruction] || b.analysis.OmittedRangeInstrsIR[instruction] || instruction.ID == NoValue {
 				continue
 			}
 			if b.goMaps != nil && b.goMaps.persistent != nil && b.goMaps.persistent.OmittedIR[instruction] {
@@ -9939,6 +9969,9 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 				continue
 			}
 			if instruction.Operation == IROpCall {
+				if _, _, intrinsicTuple := b.tupleSlotsForIR(instruction); intrinsicTuple {
+					continue
+				}
 				if signature := callSignatureIR(b.irFunction, instruction); signature != nil &&
 					signature.Results().Len() == 0 && !isDebugPrint(instruction) {
 					continue

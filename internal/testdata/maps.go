@@ -1234,3 +1234,55 @@ func PerCPUKptrMap(ctx *ruraq.XDP) ruraq.Verdict {
 	binary.LittleEndian.PutUint64(pkt[4:12], cell.Count+cell.Tag)
 	return ruraq.Pass
 }
+
+// RingPayload has the same layout as a 48-byte telemetry record.
+type RingPayload struct {
+	Seq, TS, Cgroup uint64
+	PID, UID        uint32
+	Comm            [16]byte
+}
+
+var RingPayloads chan<- RingPayload = make(chan RingPayload, 73)
+var RingSendState [2]uint64
+
+func RingPayloadSend(ctx *ruraq.XDP) ruraq.Verdict {
+	RingSendState[0]++
+	comm := [16]byte{'t', 'a', 's', 'k'}
+	ev := RingPayload{Seq: RingSendState[0], Cgroup: 3, PID: 4, UID: 5, Comm: comm}
+	alias := &comm
+	alias[0] = 'x'
+	select {
+	case RingPayloads <- ev:
+		RingSendState[1] = uint64(comm[0])
+		return ruraq.Pass
+	default:
+		return ruraq.Drop
+	}
+}
+
+func RingPayloadReused(ctx *ruraq.XDP) ruraq.Verdict {
+	ev := RingPayload{Seq: RingSendState[0], Cgroup: 3, PID: 4, UID: 5, Comm: [16]byte{'t', 'a', 's', 'k'}}
+	alias := &ev
+	alias.PID = 4
+	select {
+	case RingPayloads <- ev:
+	default:
+	}
+	RingSendState[0] = ev.Seq
+	return ruraq.Pass
+}
+
+type RingWord struct {
+	Tag   uint8
+	Value uint32
+}
+
+var RingWords chan<- [2]RingWord = make(chan [2]RingWord, 1)
+
+func RingWordsSend(ctx *ruraq.XDP) ruraq.Verdict {
+	select {
+	case RingWords <- [2]RingWord{{Tag: 1, Value: 2}, {Tag: 3, Value: 4}}:
+	default:
+	}
+	return ruraq.Pass
+}

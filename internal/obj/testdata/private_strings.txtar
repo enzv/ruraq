@@ -1,0 +1,40 @@
+Independent entry literals must not share a read-only pool.
+
+-- app/go.mod --
+module example.com/private_strings
+
+go 1.27.0
+
+require ruraq.dev v0.0.0
+
+require (
+	// Preserves arena address-space casts when loading ELF objects.
+	github.com/cilium/ebpf v0.22.1-0.20261223201447-2192186692d5
+	golang.org/x/sys v0.50.0
+	golang.org/x/tools v0.53.0
+)
+
+require (
+	golang.org/x/mod v0.43.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+)
+
+replace ruraq.dev => __RURAQ_ROOT__
+
+-- app/kernel/entry.go --
+package kernel
+import "ruraq.dev"
+var Output [1]uint32
+//go:noinline
+func pick(s string, i byte) uint32 {
+ if int(i) < len(s) { return uint32(s[i]) }
+ return 0
+}
+func First(p *ruraq.XDP) ruraq.Verdict {
+ if len(p.Data) > 0 { Output[0] = pick("abc", p.Data[0]) }
+ return ruraq.Pass
+}
+func Second(p *ruraq.XDP) ruraq.Verdict {
+ if len(p.Data) > 0 { Output[0] = pick("xyz", p.Data[0]) }
+ return ruraq.Pass
+}

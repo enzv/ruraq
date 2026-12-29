@@ -20439,3 +20439,77 @@ func TestCPUv4CodegenAndMapElemCount(t *testing.T) {
 		}
 	}
 }
+
+func TestRingPayloadForwarding(t *testing.T) {
+	for _, tc := range []struct {
+		entry    string
+		min, max int
+	}{
+		{"RingPayloadSend", 0, 4},   // Only the 16-byte comm snapshot may be copied.
+		{"RingPayloadReused", 6, 6}, // Reused storage keeps the full copy.
+		{"RingWordsSend", 0, 0},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			spec, err := testCompileCollection("testdata/maps.go", tc.entry, ebpf.XDP)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reserved, loads, submits := false, 0, 0
+			for _, ins := range spec.Programs[tc.entry].Instructions {
+				if ins.IsBuiltinCall() {
+					switch asm.BuiltinFunc(ins.Constant) {
+					case asm.FnRingbufReserve:
+						reserved = true
+					case asm.FnRingbufSubmit:
+						reserved = false
+						submits++
+					}
+				}
+				if reserved && ins.OpCode.Class() == asm.LdXClass {
+					loads++
+				}
+			}
+			if submits != 1 || loads < tc.min || loads > tc.max {
+				t.Fatalf("submits=%d payload loads=%d, want 1 and [%d,%d]", submits, loads, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+func TestCompilePackageELFsKeepsPrivateStringPoolsSeparate(t *testing.T) {
+	dir := filepath.Join(materializeModule(t, "private_strings"), "app", "kernel")
+	objects, err := CompilePackageELFs(dir, nil, "", &Options{License: "GPL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(objects[0].Object))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ entry, literal string }{{"First", "abc"}, {"Second", "xyz"}} {
+		found := false
+		for name, m := range spec.Maps {
+			if !strings.HasPrefix(name, ".rodata.") || !referencesMap(spec.Programs[tc.entry].Instructions, name) {
+				continue
+			}
+			if len(m.Contents) == 1 && bytes.Equal(m.Contents[0].Value.([]byte), []byte(tc.literal+"\x00")) {
+				found = true
+			}
+		}
+		if !found || !referencesMap(spec.Programs[tc.entry].Instructions, "Output") {
+			t.Fatalf("%s: lost private literal or shared output map", tc.entry)
+		}
+	}
+}
+
+func TestCompileCommLargeFrame(t *testing.T) {
+	spec, err := testCompileCollection("testdata/objects.go", "TaskCommLargeFrame", ebpf.Syscall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, m := range spec.Maps {
+		if m.Type == ebpf.PerCPUArray {
+			t.Fatalf("sleepable local was promoted to shared scratch: %s", name)
+		}
+	}
+}
