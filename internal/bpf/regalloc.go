@@ -18,6 +18,23 @@ type liveInterval struct {
 	start      int
 	end        int
 	regAllowed bool
+	liveBlocks []uint64 // nil means conservatively live across all blocks in [start, end]
+}
+
+func intervalsInterfere(a, b liveInterval) bool {
+	if a.end < b.start || b.end < a.start {
+		return false
+	}
+	if len(a.liveBlocks) == 0 || len(b.liveBlocks) == 0 {
+		return true
+	}
+	n := min(len(a.liveBlocks), len(b.liveBlocks))
+	for i := range n {
+		if a.liveBlocks[i]&b.liveBlocks[i] != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type scalarAllocation struct {
@@ -378,6 +395,27 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			}
 		})
 	}
+	blockIdx := make(map[*BlockIR]int, len(orderedBlocks))
+	for i, blk := range orderedBlocks {
+		blockIdx[blk] = i
+	}
+	numBlockWords := (len(orderedBlocks) + 63) / 64
+	valueLiveBlocks := make([][]uint64, len(function.Values))
+	markLiveBlock := func(id ValueID, blk *BlockIR) {
+		if blk == nil || int(id) >= len(valueLiveBlocks) {
+			return
+		}
+		bi, ok := blockIdx[blk]
+		if !ok {
+			return
+		}
+		bs := valueLiveBlocks[id]
+		if bs == nil {
+			bs = make([]uint64, numBlockWords)
+			valueLiveBlocks[id] = bs
+		}
+		bs[bi>>6] |= 1 << uint(bi&63)
+	}
 	for _, block := range orderedBlocks {
 		start, end := blockStarts[block], blockEnds[block]
 		if end < start {
@@ -385,6 +423,8 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		}
 		extendBlockBounds(liveIn[block], start, end)
 		extendBlockBounds(liveOut[block], start, end)
+		liveIn[block].forEach(func(id ValueID) { markLiveBlock(id, block) })
+		liveOut[block].forEach(func(id ValueID) { markLiveBlock(id, block) })
 	}
 	lastRunDefers := -1
 	for _, block := range function.Blocks {
@@ -432,10 +472,15 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		}
 		start := -1
 		end := -1
+		allBlocks := false
 		if _, isParameter := parameterValues[id]; isParameter {
 			start = 0
+			if len(function.Blocks) > 0 {
+				markLiveBlock(id, function.Blocks[0])
+			}
 		} else if value.Def != nil {
 			start = positions[value.Def]
+			markLiveBlock(id, value.Def.Block)
 			if extractPos, ok := extractResultPosition(value, positions); ok {
 				start = extractPos
 			}
@@ -446,6 +491,7 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 					if edge.Pred == nil {
 						continue
 					}
+					markLiveBlock(id, edge.Pred)
 					if predPos, ok := lastInstructionPosition(edge.Pred, positions); ok {
 						if predPos < start {
 							start = predPos
@@ -472,6 +518,7 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			}
 			if user.Operation == IROpDefer && lastRunDefers > end {
 				end = lastRunDefers
+				allBlocks = true
 				return
 			}
 			if user.Operation == IROpPhi {
@@ -479,6 +526,7 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 					if edge.Value != id || edge.Pred == nil {
 						continue
 					}
+					markLiveBlock(id, edge.Pred)
 					if usePosition, ok := lastInstructionPosition(edge.Pred, positions); ok {
 						if usePosition < start {
 							start = usePosition
@@ -490,6 +538,7 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 				}
 				return
 			}
+			markLiveBlock(id, user.Block)
 			if usePosition, ok := positions[user]; ok {
 				if usePosition < start {
 					start = usePosition
@@ -513,12 +562,18 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		}
 		if end < start {
 			start, end = 0, position-1
+			allBlocks = true
+		}
+		var lb []uint64
+		if !allBlocks && int(id) < len(valueLiveBlocks) {
+			lb = valueLiveBlocks[id]
 		}
 		intervals = append(intervals, liveInterval{
 			value:      id,
 			start:      start,
 			end:        end,
 			regAllowed: regEligible[id],
+			liveBlocks: lb,
 		})
 	}
 
@@ -684,6 +739,67 @@ func colorSpilledScalars(intervals []liveInterval, registers map[ValueID]asm.Reg
 		colors[interval.value] = color
 	}
 	return colors, len(slots)
+}
+
+// colorSliceDescriptors assigns dynamic slice (length, capacity) descriptor
+// pairs with disjoint conservative intervals to the same pair of 8-byte stack
+// slots. Both slots hold plain scalar integers, so sharing across disjoint live
+// ranges is verifier-safe.
+// colorUnifiedWordSlots assigns disjoint 8-byte stack slots across spilled
+// scalar/pointer values, slice length/capacity descriptors, and string length
+// descriptors in one unified linear-scan pass so non-overlapping slots share
+// stack space across all three categories.
+func colorUnifiedWordSlots(
+	intervals []liveInterval,
+	registers map[ValueID]asm.Register,
+	needsSliceDesc map[ValueID]bool,
+	needsStringLen map[ValueID]bool,
+) (spillColors, sliceLenColors, sliceCapColors, stringLenColors map[ValueID]int, slotCount int) {
+	type slot struct {
+		members []liveInterval
+	}
+	var slots []slot
+	assign := func(iv liveInterval) int {
+		for index := range slots {
+			conflict := false
+			for _, m := range slots[index].members {
+				if intervalsInterfere(iv, m) {
+					conflict = true
+					break
+				}
+			}
+			if !conflict {
+				slots[index].members = append(slots[index].members, iv)
+				return index
+			}
+		}
+		color := len(slots)
+		slots = append(slots, slot{members: []liveInterval{iv}})
+		return color
+	}
+	for _, interval := range intervals {
+		if _, inReg := registers[interval.value]; !inReg {
+			if spillColors == nil {
+				spillColors = make(map[ValueID]int)
+			}
+			spillColors[interval.value] = assign(interval)
+		}
+		if needsSliceDesc[interval.value] {
+			if sliceLenColors == nil {
+				sliceLenColors = make(map[ValueID]int)
+				sliceCapColors = make(map[ValueID]int)
+			}
+			sliceLenColors[interval.value] = assign(interval)
+			sliceCapColors[interval.value] = assign(interval)
+		}
+		if needsStringLen[interval.value] {
+			if stringLenColors == nil {
+				stringLenColors = make(map[ValueID]int)
+			}
+			stringLenColors[interval.value] = assign(interval)
+		}
+	}
+	return spillColors, sliceLenColors, sliceCapColors, stringLenColors, len(slots)
 }
 
 // allocColorGroup describes a shared stack region for disjoint non-escaping
@@ -883,17 +999,200 @@ func recordMaxSite(sites map[int]int, blk, pos int) {
 }
 
 // colorNonEscapingAllocs assigns disjoint non-escaping local IROpAlloc
-// instructions to shared aligned stack regions. Allocations used by defer or
-// with cycle-wrapped lifetimes are left uncolored (dedicated slots).
-func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
-	cfg, instPos, ok := prepareAcyclicColoring(function, sizes)
-	if !ok {
+// instructions to shared aligned stack regions. In acyclic CFGs it uses exact
+// per-block live spans; in cyclic CFGs it uses loop-extended linear live
+// intervals from scalarAllocation.intervals so sequential local buffers (such
+// as strconv.AppendUint's [24]byte arrays) share stack space safely.
+func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes, intervals []liveInterval, isScratchpad func(*InstructionIR) bool) (map[ValueID]int, []allocColorGroup) {
+	if function == nil || sizes == nil {
 		return nil, nil
+	}
+	cfg, instPos, acyclic := prepareAcyclicColoring(function, sizes)
+	if !acyclic {
+		orderedBlocks := rpoBlocks(function.Blocks)
+		positions := make(map[*InstructionIR]int)
+		pos := 0
+		for _, blk := range orderedBlocks {
+			for _, in := range blk.Instructions {
+				if omitted[in] {
+					continue
+				}
+				positions[in] = pos
+				pos++
+			}
+		}
+		ivByID := make(map[ValueID]liveInterval, len(intervals))
+		for _, iv := range intervals {
+			ivByID[iv.value] = iv
+		}
+		type cyclicAllocSpan struct {
+			id        ValueID
+			size      int
+			alignment int
+			start     int
+			end       int
+		}
+		var spans []cyclicAllocSpan
+		for _, block := range function.Blocks {
+			for _, inst := range block.Instructions {
+				if omitted[inst] || inst.Operation != IROpAlloc || inst.ID == NoValue || (isScratchpad != nil && isScratchpad(inst)) {
+					continue
+				}
+				val := function.Value(inst.ID)
+				if val == nil || val.Type == nil {
+					continue
+				}
+				ptr, ok := types.Unalias(val.Type).Underlying().(*types.Pointer)
+				if !ok || !isMemoryType(ptr.Elem()) {
+					continue
+				}
+				sz, align := int(sizes.Sizeof(ptr.Elem())), int(sizes.Alignof(ptr.Elem()))
+				if sz <= 0 || align <= 0 || align > 8 {
+					continue
+				}
+				allocPos, hasPos := positions[inst]
+				if !hasPos {
+					continue
+				}
+				minStart, maxEnd := allocPos, allocPos
+				seen := map[ValueID]bool{inst.ID: true}
+				work := []*ValueIR{val}
+				unsafe := false
+				for len(work) > 0 && !unsafe {
+					cur := work[len(work)-1]
+					work = work[:len(work)-1]
+					for _, user := range cur.Users {
+						if omitted[user] {
+							continue
+						}
+						if user.Operation == IROpDefer || user.Operation == IROpPhi {
+							unsafe = true
+							break
+						}
+						if user.Operation == IROpStore && len(user.Args) == 2 && user.Args[1] == cur.ID {
+							unsafe = true
+							break
+						}
+						if upos, ok := positions[user]; ok {
+							if upos < allocPos {
+								unsafe = true
+								break
+							}
+							if upos > maxEnd {
+								maxEnd = upos
+							}
+						}
+						if user.ID != NoValue && !seen[user.ID] {
+							switch user.Operation {
+							case IROpFieldAddr, IROpIndexAddr, IROpSlice, IROpConvert, IROpChangeType, IROpMakeInterface:
+								if uiv, ok := ivByID[user.ID]; ok {
+									if uiv.start < minStart {
+										minStart = uiv.start
+									}
+									if uiv.end > maxEnd {
+										maxEnd = uiv.end
+									}
+								}
+								if uv := function.Value(user.ID); uv != nil {
+									seen[user.ID] = true
+									work = append(work, uv)
+								}
+							case IROpCall:
+								if user.Call != nil && user.Call.Builtin == "append" && len(user.Call.Args) >= 1 && user.Call.Args[0] == cur.ID {
+									if uiv, ok := ivByID[user.ID]; ok {
+										if uiv.start < minStart {
+											minStart = uiv.start
+										}
+										if uiv.end > maxEnd {
+											maxEnd = uiv.end
+										}
+									}
+									if uv := function.Value(user.ID); uv != nil {
+										seen[user.ID] = true
+										work = append(work, uv)
+									}
+								} else if user.Call == nil || (user.Call.Builtin != "len" && user.Call.Builtin != "cap" && user.Call.Builtin != "append") {
+									unsafe = true
+								}
+							}
+						}
+					}
+				}
+				if !unsafe {
+					spans = append(spans, cyclicAllocSpan{
+						id:        inst.ID,
+						size:      sz,
+						alignment: align,
+						start:     minStart,
+						end:       maxEnd,
+					})
+				}
+			}
+		}
+		if len(spans) == 0 {
+			return nil, nil
+		}
+		// Sort by size descending, then start ascending so same-size buffers
+		// pack together without inflating small-alloc groups.
+		sort.Slice(spans, func(i, j int) bool {
+			if spans[i].size != spans[j].size {
+				return spans[i].size > spans[j].size
+			}
+			if spans[i].start != spans[j].start {
+				return spans[i].start < spans[j].start
+			}
+			return spans[i].id < spans[j].id
+		})
+		type colorBucket struct {
+			group   allocColorGroup
+			members []cyclicAllocSpan
+		}
+		var buckets []colorBucket
+		colors := make(map[ValueID]int, len(spans))
+		for _, sp := range spans {
+			placed := -1
+			for bi := range buckets {
+				// Avoid packing tiny allocs into huge buffers if a closer size
+				// bucket exists; any bucket with size >= sp.size works since we
+				// iterate in descending size order.
+				conflict := false
+				for _, m := range buckets[bi].members {
+					if sp.start <= m.end && m.start <= sp.end {
+						conflict = true
+						break
+					}
+				}
+				if !conflict {
+					placed = bi
+					break
+				}
+			}
+			if placed < 0 {
+				placed = len(buckets)
+				buckets = append(buckets, colorBucket{
+					group: allocColorGroup{size: sp.size, alignment: sp.alignment},
+				})
+			} else {
+				if sp.size > buckets[placed].group.size {
+					buckets[placed].group.size = sp.size
+				}
+				if sp.alignment > buckets[placed].group.alignment {
+					buckets[placed].group.alignment = sp.alignment
+				}
+			}
+			buckets[placed].members = append(buckets[placed].members, sp)
+			colors[sp.id] = placed
+		}
+		groups := make([]allocColorGroup, len(buckets))
+		for i := range buckets {
+			groups[i] = buckets[i].group
+		}
+		return colors, groups
 	}
 	var items []cfgLiveSpan
 	for bIdx, block := range function.Blocks {
 		for iIdx, inst := range block.Instructions {
-			if omitted[inst] || inst.Operation != IROpAlloc || inst.ID == NoValue {
+			if omitted[inst] || inst.Operation != IROpAlloc || inst.ID == NoValue || (isScratchpad != nil && isScratchpad(inst)) {
 				continue
 			}
 			val := function.Value(inst.ID)
@@ -952,7 +1251,126 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 func colorDisjointAggregates(function *FunctionIR, omitted map[*InstructionIR]bool, sizes types.Sizes) (map[ValueID]int, []allocColorGroup) {
 	cfg, instPos, ok := prepareAcyclicColoring(function, sizes)
 	if !ok {
-		return nil, nil
+		// In cyclic CFGs, single-block aggregate values (such as multi-return
+		// call tuples immediately extracted in the same block) still have exact
+		// intra-block live spans and can safely share stack slots.
+		orderedBlocks := rpoBlocks(function.Blocks)
+		positions := make(map[*InstructionIR]int)
+		pos := 0
+		for _, blk := range orderedBlocks {
+			for _, in := range blk.Instructions {
+				if omitted[in] {
+					continue
+				}
+				positions[in] = pos
+				pos++
+			}
+		}
+		type cyclicAggSpan struct {
+			id        ValueID
+			size      int
+			alignment int
+			start     int
+			end       int
+		}
+		var spans []cyclicAggSpan
+		for _, block := range function.Blocks {
+			for _, inst := range block.Instructions {
+				if omitted[inst] || inst.ID == NoValue || inst.Operation == IROpAlloc || inst.Operation == IROpPhi {
+					continue
+				}
+				val := function.Value(inst.ID)
+				if val == nil || val.Type == nil || (!isAggregateType(val.Type) && !isAggregateWithUniqueHandle(val.Type)) {
+					continue
+				}
+				sz, align := int(sizes.Sizeof(val.Type)), int(sizes.Alignof(val.Type))
+				if sz <= 0 || align <= 0 || align > 8 {
+					continue
+				}
+				defPos, hasDef := positions[inst]
+				if !hasDef {
+					continue
+				}
+				maxEnd := defPos
+				unsafe := false
+				for _, user := range val.Users {
+					if omitted[user] {
+						continue
+					}
+					if user.Operation == IROpDefer || user.Operation == IROpPhi || user.Block != block {
+						unsafe = true
+						break
+					}
+					upos, hasU := positions[user]
+					if !hasU || upos < defPos {
+						unsafe = true
+						break
+					}
+					if upos > maxEnd {
+						maxEnd = upos
+					}
+				}
+				if !unsafe {
+					spans = append(spans, cyclicAggSpan{
+						id: inst.ID, size: sz, alignment: align, start: defPos, end: maxEnd,
+					})
+				}
+			}
+		}
+		if len(spans) == 0 {
+			return nil, nil
+		}
+		sort.Slice(spans, func(i, j int) bool {
+			if spans[i].size != spans[j].size {
+				return spans[i].size > spans[j].size
+			}
+			if spans[i].start != spans[j].start {
+				return spans[i].start < spans[j].start
+			}
+			return spans[i].id < spans[j].id
+		})
+		type colorBucket struct {
+			group   allocColorGroup
+			members []cyclicAggSpan
+		}
+		var buckets []colorBucket
+		colors := make(map[ValueID]int, len(spans))
+		for _, sp := range spans {
+			placed := -1
+			for bi := range buckets {
+				conflict := false
+				for _, m := range buckets[bi].members {
+					if sp.start <= m.end && m.start <= sp.end {
+						conflict = true
+						break
+					}
+				}
+				if !conflict {
+					placed = bi
+					break
+				}
+			}
+			if placed < 0 {
+				placed = len(buckets)
+				buckets = append(buckets, colorBucket{
+					group: allocColorGroup{size: sp.size, alignment: sp.alignment},
+				})
+			} else {
+				if sp.size > buckets[placed].group.size {
+					buckets[placed].group.size = sp.size
+				}
+				if sp.alignment > buckets[placed].group.alignment {
+					buckets[placed].group.alignment = sp.alignment
+				}
+			}
+			buckets[placed].members = append(buckets[placed].members, sp)
+			colors[sp.id] = placed
+		}
+		groups := make([]allocColorGroup, len(buckets))
+		for i := range buckets {
+			groups[i] = buckets[i].group
+		}
+		return colors, groups
 	}
 	var items []cfgLiveSpan
 	for bIdx, block := range function.Blocks {
@@ -1037,7 +1455,7 @@ func verifyScalarAllocation(alloc scalarAllocation, spills map[ValueID]int, rese
 				}
 			}
 			if sa, okA := spills[a.value]; okA {
-				if sb, okB := spills[b.value]; okB && sa == sb {
+				if sb, okB := spills[b.value]; okB && sa == sb && intervalsInterfere(a, b) {
 					return FormatError("regalloc: overlapping values %d and %d share spill slot %d", a.value, b.value, sa)
 				}
 			}

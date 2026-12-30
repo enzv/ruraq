@@ -5,11 +5,13 @@ package internal_test
 
 import (
 	"bytes"
+	"context"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/bits"
 	"math/rand/v2"
@@ -10795,14 +10797,16 @@ func requireKernelKsockSupport(t *testing.T) {
 }
 
 type ksockPorts struct {
-	UDP4   uint16
-	Empty  uint16
-	LSM1   uint16
-	LSM2   uint16
-	Pin    uint16
-	Global uint16
-	Defer  uint16
-	Swap   uint16
+	UDP4     uint16
+	Empty    uint16
+	LSM1     uint16
+	LSM2     uint16
+	Pin      uint16
+	Global   uint16
+	Defer    uint16
+	Swap     uint16
+	SlogJSON uint16
+	SlogText uint16
 }
 
 type ksockBundle struct {
@@ -11019,6 +11023,74 @@ func TestKsockUDP4(t *testing.T) {
 	want := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	if !bytes.Equal(buf[:n], want) {
 		t.Fatalf("UDP4 payload = %x (len %d), want %x", buf[:n], n, want)
+	}
+}
+
+func TestKsockSlogJSONExport(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectKernelSocket)
+	requireKernelKsockSupport(t)
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{SlogJSON: port}}, "KsockSlogJSONSetup", "KsockSlogJSONExport")
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSlogJSONSetup"]); err != nil || res != 0 {
+		t.Fatalf("KsockSlogJSONSetup() = (%d, %v), want (0, nil)", res, err)
+	}
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSlogJSONExport"]); err != nil || res != 0 {
+		t.Fatalf("KsockSlogJSONExport() = (%d, %v), want (0, nil)", res, err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	n, _, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDP: %v", err)
+	}
+	var wantBuf bytes.Buffer
+	h := slog.NewJSONHandler(&wantBuf, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelWarn, "bind", 0)
+	if err := h.Handle(context.Background(), r); err != nil {
+		t.Fatalf("gc slog.JSONHandler.Handle: %v", err)
+	}
+	if !bytes.Equal(buf[:n], wantBuf.Bytes()) {
+		t.Fatalf("UDP JSON payload = %q, want %q", buf[:n], wantBuf.Bytes())
+	}
+}
+
+func TestKsockSlogTextExport(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectKernelSocket)
+	requireKernelKsockSupport(t)
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+
+	coll := loadKsockPrograms(t, map[string]any{"KsockCfg": ksockPorts{SlogText: port}}, "KsockSlogTextSetup", "KsockSlogTextExport")
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSlogTextSetup"]); err != nil || res != 0 {
+		t.Fatalf("KsockSlogTextSetup() = (%d, %v), want (0, nil)", res, err)
+	}
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSlogTextExport"]); err != nil || res != 0 {
+		t.Fatalf("KsockSlogTextExport() = (%d, %v), want (0, nil)", res, err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	n, _, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDP: %v", err)
+	}
+	var wantBuf bytes.Buffer
+	h := slog.NewTextHandler(&wantBuf, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "event", 0)
+	if err := h.Handle(context.Background(), r); err != nil {
+		t.Fatalf("gc slog.TextHandler.Handle: %v", err)
+	}
+	if !bytes.Equal(buf[:n], wantBuf.Bytes()) {
+		t.Fatalf("UDP Text payload = %q, want %q", buf[:n], wantBuf.Bytes())
 	}
 }
 
@@ -13779,4 +13851,24 @@ func TestBPFMapsRingPayload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStdlibSlogHandlers(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectStdlibIO)
+	in := make([]byte, 256)
+	in[0] = 42
+	in[1] = 7
+	in[2] = 1
+	in[3] = 5
+	runCases(t, []testCase{
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogJSONEmpty", fn: fixtures.StdlibSlogJSONEmpty, inputs: []any{make([]byte, 256)}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogTextEmpty", fn: fixtures.StdlibSlogTextEmpty, inputs: []any{make([]byte, 256)}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogJSONUint", fn: fixtures.StdlibSlogJSONUint, inputs: []any{in}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogJSONBool", fn: fixtures.StdlibSlogJSONBool, inputs: []any{in}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogJSONStrings", fn: fixtures.StdlibSlogJSONStrings, inputs: []any{in}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogTextBool", fn: fixtures.StdlibSlogTextBool, inputs: []any{in}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogTextQuoted", fn: fixtures.StdlibSlogTextQuoted, inputs: []any{in}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogJSONLevelFilter", fn: fixtures.StdlibSlogJSONLevelFilter, inputs: []any{in}},
+		{subject: testenv.SubjectStdlibIO, source: "testdata/stdlib.go", entry: "StdlibSlogTextLevelFilter", fn: fixtures.StdlibSlogTextLevelFilter, inputs: []any{in}},
+	})
 }

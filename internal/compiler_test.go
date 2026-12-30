@@ -15968,8 +15968,11 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 		{"StdlibSlogBadContext", ebpf.XDP, "context must be nil or context.Background()"},
 		{"StdlibSlogBadLevel", ebpf.XDP, "level must be a compile-time int32 constant"},
 		{"StdlibSlogBadValue", ebpf.XDP, "unsupported type"},
-		{"StdlibSlogBadLogger", ebpf.XDP, "log/slog.New requires Go runtime semantics"},
-		{"StdlibSlogBadSetDefault", ebpf.XDP, "log/slog.SetDefault requires Go runtime semantics"},
+		{"StdlibSlogBadLogger", ebpf.XDP, "panic requires Go panic and recovery semantics"},
+		{"StdlibSlogBadSetDefault", ebpf.XDP, "log/slog.SetDefault mutates process-wide runtime state; use a local logger from slog.New"},
+		{"StdlibSlogUnsuppressedTime", ebpf.XDP, "time.Time formatting requires userspace timezone tables; omit slog.TimeKey via slog.HandlerOptions.ReplaceAttr or pass zero time.Time{} in slog.NewRecord"},
+		{"StdlibSlogAnyUnsupportedStruct", ebpf.XDP, "encoding/json serialization requires Go runtime reflection"},
+		{"StdlibSlogUnboundedString", ebpf.XDP, "cannot be proven safe"},
 		{"StdlibSlogBadFormattedPrint", ebpf.XDP, "fmt.Printf requires Go runtime semantics"},
 		{"StdlibSlogOversized", ebpf.XDP, "maximum is 4096 bytes"},
 		{"StdlibSlogUnderSpinLock", ebpf.XDP, "calls are not allowed while a BPF spin lock is held"},
@@ -15979,6 +15982,26 @@ func TestCompileStdlibSlogRejectsUnsupportedContracts(t *testing.T) {
 			_, err := testCompileObject("testdata/stdlib.go", test.entry, test.kind, &Options{License: "GPL"})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("compile error = %v, want substring %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestCompileKsockSlogExport(t *testing.T) {
+	btfPath := WriteSyntheticKsockBTF(t)
+	for _, entry := range []string{"KsockSlogJSONExport", "KsockSlogTextExport"} {
+		t.Run(entry, func(t *testing.T) {
+			obj, err := testCompileObject("testdata/ksock.go", entry, ebpf.Syscall, &Options{
+				License:    "GPL",
+				EnableBTF:  true,
+				EnableCORE: true,
+				KernelBTF:  btfPath,
+			})
+			if err != nil {
+				t.Fatalf("CompileObject(ksock.go, %s): %v", entry, err)
+			}
+			if len(obj) == 0 {
+				t.Fatalf("CompileObject(ksock.go, %s) returned empty ELF", entry)
 			}
 		})
 	}
@@ -16070,7 +16093,7 @@ func TestCompileStdlibBinaryRejectsUnsupportedAndUnprovedCases(t *testing.T) {
 		entry string
 		want  string
 	}{
-		{entry: "StdlibBinaryShortBufferRejected", want: "slice index is not proven below its runtime length"},
+		{entry: "StdlibBinaryShortBufferRejected", want: "not proven within its backing"},
 	}
 	for _, test := range tests {
 		t.Run(test.entry, func(t *testing.T) {

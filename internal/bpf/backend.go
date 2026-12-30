@@ -860,10 +860,13 @@ type backend struct {
 	makeSliceStorageIR      map[ValueID]localStorage
 	sliceLengthSlotsIR      map[ValueID]int16
 	sliceCapacitySlotsIR    map[ValueID]int16
+	sliceLenColorsIR        map[ValueID]int
+	sliceCapColorsIR        map[ValueID]int
 	sliceStartSlotsIR       map[ValueID]int16
 	variadicBackings        map[ValueID]int16
 	deferredRingbufZeroIR   map[ValueID]mapResource
 	stringLengthSlotsIR     map[ValueID]int16
+	stringLenColorsIR       map[ValueID]int
 	stringStorageIR         map[ValueID]localStorage
 	byteSliceStorageIR      map[ValueID]localStorage
 	stringLiterals          map[string]uint32
@@ -926,6 +929,7 @@ type backend struct {
 	halvingPreheaderInitsIR map[*BlockIR][]halvingGuardInit
 	fileReadScratch         int16
 	zeroAggregateScratch    int16
+	sharedCallArgFrame      localStorage
 	labelsIR                map[*BlockIR]string
 	edgeLabels              map[string]string
 	iterNumLoops            map[*BlockIR]*IterNumLoop
@@ -1076,6 +1080,52 @@ func (b *backend) allocateValueSlotIR(value *ValueIR) (int16, error) {
 	return offset, err
 }
 
+func (b *backend) allocateColoredWordSlot(color int) (int16, error) {
+	if color < 0 || color >= len(b.spillSlots) {
+		return 0, FormatError("IR value has an invalid unified word slot color %d", color)
+	}
+	if offset := b.spillSlots[color]; offset != 0 {
+		return offset, nil
+	}
+	offset, err := b.allocate(8)
+	if err != nil {
+		return 0, err
+	}
+	b.spillSlots[color] = offset
+	return offset, nil
+}
+
+func (b *backend) allocateSliceDescSlots(id ValueID) (int16, int16, error) {
+	if lenColor, ok := b.sliceLenColorsIR[id]; ok {
+		capColor := b.sliceCapColorsIR[id]
+		lengthOffset, err := b.allocateColoredWordSlot(lenColor)
+		if err != nil {
+			return 0, 0, err
+		}
+		capacityOffset, err := b.allocateColoredWordSlot(capColor)
+		if err != nil {
+			return 0, 0, err
+		}
+		return lengthOffset, capacityOffset, nil
+	}
+	lengthOffset, err := b.allocate(8)
+	if err != nil {
+		return 0, 0, err
+	}
+	capacityOffset, err := b.allocate(8)
+	if err != nil {
+		return 0, 0, err
+	}
+	return lengthOffset, capacityOffset, nil
+}
+
+func (b *backend) allocateStringLenSlot(id ValueID) (int16, error) {
+	if color, ok := b.stringLenColorsIR[id]; ok {
+		return b.allocateColoredWordSlot(color)
+	}
+	return b.allocate(8)
+}
+
 func deferredOpaqueContextCaptureIR(allocation *InstructionIR, packagePath string) bool {
 	if allocation == nil || allocation.Operation != IROpAlloc || allocation.ID == NoValue ||
 		allocation.Block == nil || allocation.Block.Function == nil {
@@ -1205,7 +1255,52 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	for id, register := range scalarAllocation.registers {
 		registersIR[id] = register
 	}
-	spillColorsIR, spillColorCount := colorSpilledScalars(scalarAllocation.intervals, scalarAllocation.registers)
+	needsSliceDesc := make(map[ValueID]bool)
+	for _, blk := range functionIR.Blocks {
+		for _, inst := range blk.Instructions {
+			if inst.ID == NoValue {
+				continue
+			}
+			switch inst.Operation {
+			case IROpMakeSlice:
+				needsSliceDesc[inst.ID] = true
+			case IROpSlice:
+				if _, proven := analysis.DynamicSliceBoundsIR[inst]; proven {
+					needsSliceDesc[inst.ID] = true
+				}
+			case IROpCall:
+				if inst.Call != nil {
+					if _, proven := analysis.DynamicAppendBoundsIR[inst]; proven ||
+						isUnsafeSliceCallIR(inst.Call) ||
+						(isCommMethod(inst.Call.StaticExt, cfg.PackagePath) && isByteSliceType(inst.Type)) {
+						needsSliceDesc[inst.ID] = true
+					}
+				}
+			case IROpPhi:
+				if _, proven := analysis.DynamicPhiSlicesIR[inst]; proven {
+					needsSliceDesc[inst.ID] = true
+				}
+			case IROpChangeType:
+				if len(inst.Args) == 1 && isSliceType(inst.Type) {
+					if srcVal := functionIR.Value(inst.Args[0]); srcVal != nil && isSliceType(srcVal.Type) &&
+						types.Identical(types.Unalias(inst.Type).Underlying(), types.Unalias(srcVal.Type).Underlying()) {
+						needsSliceDesc[inst.ID] = true
+					}
+				}
+			}
+		}
+	}
+	needsStringLen := make(map[ValueID]bool)
+	for _, blk := range functionIR.Blocks {
+		for _, inst := range blk.Instructions {
+			if inst.ID != NoValue && isStringType(inst.Type) {
+				needsStringLen[inst.ID] = true
+			}
+		}
+	}
+	spillColorsIR, sliceLenColorsIR, sliceCapColorsIR, stringLenColorsIR, spillColorCount := colorUnifiedWordSlots(
+		scalarAllocation.intervals, scalarAllocation.registers, needsSliceDesc, needsStringLen,
+	)
 	if testing.Testing() {
 		if err := verifyScalarAllocation(scalarAllocation, spillColorsIR, reservedRegisters...); err != nil {
 			return nil, err
@@ -1259,10 +1354,13 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		makeSliceStorageIR:      make(map[ValueID]localStorage),
 		sliceLengthSlotsIR:      make(map[ValueID]int16),
 		sliceCapacitySlotsIR:    make(map[ValueID]int16),
+		sliceLenColorsIR:        sliceLenColorsIR,
+		sliceCapColorsIR:        sliceCapColorsIR,
 		sliceStartSlotsIR:       make(map[ValueID]int16),
 		variadicBackings:        make(map[ValueID]int16),
 		deferredRingbufZeroIR:   make(map[ValueID]mapResource),
 		stringLengthSlotsIR:     make(map[ValueID]int16),
+		stringLenColorsIR:       stringLenColorsIR,
 		stringStorageIR:         make(map[ValueID]localStorage),
 		byteSliceStorageIR:      make(map[ValueID]localStorage),
 		stringLiterals:          stringLiterals,
@@ -1422,7 +1520,10 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	}
 	b.scalarSpillColorsIR = spillColorsIR
 	b.spillSlots = make([]int16, spillColorCount)
-	allocColors, allocGroups := colorNonEscapingAllocs(functionIR, analysis.OmittedRangeInstrsIR, sizes)
+	allocColors, allocGroups := colorNonEscapingAllocs(functionIR, analysis.OmittedRangeInstrsIR, sizes, scalarAllocation.intervals, func(inst *InstructionIR) bool {
+		_, planned := b.scratchpadAlloc(inst)
+		return planned
+	})
 	allocGroupOffsets := make([]int16, len(allocGroups))
 	aggColors, aggGroups := colorDisjointAggregates(functionIR, analysis.OmittedRangeInstrsIR, sizes)
 	aggGroupOffsets := make([]int16, len(aggGroups))
@@ -1738,9 +1839,39 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 		}
 	}
+	// Pre-scan FrameABI call sites so all non-overlapping argument marshaling
+	// frames share a single stack buffer sized to the maximum argument frame.
+	var maxCallArgSize, maxCallArgAlign int
+	for _, plannedCall := range b.functionPlan.CallSites {
+		if plannedCall.IR.Callee == nil || b.callSymbolsIR[plannedCall.IR.Callee] == "" {
+			continue
+		}
+		if plannedCall.Layout.Kind == FrameABI {
+			if plannedCall.Layout.Arguments.Size > maxCallArgSize {
+				maxCallArgSize = plannedCall.Layout.Arguments.Size
+			}
+			if plannedCall.Layout.Arguments.Alignment > maxCallArgAlign {
+				maxCallArgAlign = plannedCall.Layout.Arguments.Alignment
+			}
+		}
+	}
+	if maxCallArgSize > 0 {
+		if maxCallArgAlign <= 0 {
+			maxCallArgAlign = 8
+		}
+		off, err := b.allocateAligned(maxCallArgSize, maxCallArgAlign)
+		if err != nil {
+			return nil, err
+		}
+		b.sharedCallArgFrame = localStorage{offset: off, size: maxCallArgSize}
+	}
 	// Plan instruction storage in MIR order. Source nodes are looked up only
 	// for allocation helpers that have not yet moved to typed IR inputs.
+	var sharedSlicePhiScratch []sliceDescriptorScratch
+	var sharedStringPhiScratch []int16
 	for _, blockIR := range b.irFunction.Blocks {
+		blockSlicePhiIdx := 0
+		blockStringPhiIdx := 0
 		label := b.newLabel("block")
 		b.labelsIR[blockIR] = label
 		for _, instructionIR := range blockIR.Instructions {
@@ -2203,7 +2334,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 			if isStringType(value.Type) {
 				if _, exists := b.stringLengthSlotsIR[instructionIR.ID]; !exists {
-					offset, err := b.allocate(8)
+					offset, err := b.allocateStringLenSlot(instructionIR.ID)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -2329,11 +2460,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					backing = localStorage{offset: backingOffset, size: backingSize}
 				}
 				b.makeSliceStorageIR[instructionIR.ID] = backing
-				lengthOffset, err := b.allocate(8)
-				if err != nil {
-					return nil, wrapSourceError(fset, instructionIR.Position, err)
-				}
-				capacityOffset, err := b.allocate(8)
+				lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(instructionIR.ID)
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
@@ -2387,11 +2514,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					if _, proven := analysis.DynamicSliceBoundsIR[instructionIR]; !proven {
 						return nil, check.SourceError(fset, instructionIR.Position, "slice has no dynamic bounds proof")
 					}
-					lengthOffset, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, instructionIR.Position, err)
-					}
-					capacityOffset, err := b.allocate(8)
+					lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(instructionIR.ID)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -2415,11 +2538,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
 					}
-					lengthOffset, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, instructionIR.Position, err)
-					}
-					capacityOffset, err := b.allocate(8)
+					lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(instructionIR.ID)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -2436,11 +2555,18 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 				}
 				if _, proven := analysis.DynamicAppendBoundsIR[instructionIR]; proven {
-					lengthOffset, err := b.allocate(8)
+					lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(instructionIR.ID)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
-					capacityOffset, err := b.allocate(8)
+					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
+					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
+				}
+			}
+			if instructionIR.Operation == IROpChangeType && len(instructionIR.Args) == 1 && isSliceType(instructionIR.Type) {
+				if srcVal := b.irFunction.Value(instructionIR.Args[0]); srcVal != nil && isSliceType(srcVal.Type) &&
+					types.Identical(types.Unalias(instructionIR.Type).Underlying(), types.Unalias(srcVal.Type).Underlying()) {
+					lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(instructionIR.ID)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -2451,33 +2577,37 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			if instructionIR.Operation == IROpPhi {
 				if isStringType(instructionIR.Type) {
 					if _, bounded := boundedStringLengthIR(b.irFunction.Value(instructionIR.ID), analysis, make(map[*ValueIR]bool)); bounded {
-						scratchLength, err := b.allocate(8)
-						if err != nil {
-							return nil, wrapSourceError(fset, instructionIR.Position, err)
+						if blockStringPhiIdx >= len(sharedStringPhiScratch) {
+							scratchLength, err := b.allocate(8)
+							if err != nil {
+								return nil, wrapSourceError(fset, instructionIR.Position, err)
+							}
+							sharedStringPhiScratch = append(sharedStringPhiScratch, scratchLength)
 						}
-						b.stringPhiScratchIR[instructionIR] = scratchLength
+						b.stringPhiScratchIR[instructionIR] = sharedStringPhiScratch[blockStringPhiIdx]
+						blockStringPhiIdx++
 					}
 				}
 				if _, proven := analysis.DynamicPhiSlicesIR[instructionIR]; proven {
-					lengthOffset, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, instructionIR.Position, err)
-					}
-					capacityOffset, err := b.allocate(8)
+					lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(instructionIR.ID)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
 					b.sliceLengthSlotsIR[instructionIR.ID] = lengthOffset
 					b.sliceCapacitySlotsIR[instructionIR.ID] = capacityOffset
-					scratchLength, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, instructionIR.Position, err)
+					if blockSlicePhiIdx >= len(sharedSlicePhiScratch) {
+						scratchLength, err := b.allocate(8)
+						if err != nil {
+							return nil, wrapSourceError(fset, instructionIR.Position, err)
+						}
+						scratchCapacity, err := b.allocate(8)
+						if err != nil {
+							return nil, wrapSourceError(fset, instructionIR.Position, err)
+						}
+						sharedSlicePhiScratch = append(sharedSlicePhiScratch, sliceDescriptorScratch{length: scratchLength, capacity: scratchCapacity})
 					}
-					scratchCapacity, err := b.allocate(8)
-					if err != nil {
-						return nil, wrapSourceError(fset, instructionIR.Position, err)
-					}
-					b.slicePhiScratchIR[instructionIR] = sliceDescriptorScratch{length: scratchLength, capacity: scratchCapacity}
+					b.slicePhiScratchIR[instructionIR] = sharedSlicePhiScratch[blockSlicePhiIdx]
+					blockSlicePhiIdx++
 				}
 			}
 			_, _, resultStorageAllocated := b.tupleSlotsForIR(instructionIR)
@@ -2734,15 +2864,29 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	if b.analysis != nil && len(b.analysis.HalvingLoopGuardsIR) > 0 {
 		b.halvingGuardSlotsIR = make(map[*BlockIR]int16, len(b.analysis.HalvingLoopGuardsIR))
 		b.halvingPreheaderInitsIR = make(map[*BlockIR][]halvingGuardInit, len(b.analysis.HalvingLoopGuardsIR))
+		natLoops := check.PlanFunctionLoopsIR(b.irFunction, nil)
+		var sharedHalvingSlots []int16
 		for _, blk := range b.irFunction.Blocks {
 			guard, ok := b.analysis.HalvingLoopGuardsIR[blk]
 			if !ok || guard.Preheader == nil || guard.ExitBlock == nil || guard.MaxTrips <= 0 {
 				continue
 			}
-			off, err := b.allocateAligned(8, 8)
-			if err != nil {
-				return nil, err
+			depth := 0
+			for otherHdr := range b.analysis.HalvingLoopGuardsIR {
+				if otherHdr != blk {
+					if nl := natLoops[otherHdr]; nl != nil && nl.BodyBlocks[blk] {
+						depth++
+					}
+				}
 			}
+			for len(sharedHalvingSlots) <= depth {
+				off, err := b.allocateAligned(8, 8)
+				if err != nil {
+					return nil, err
+				}
+				sharedHalvingSlots = append(sharedHalvingSlots, off)
+			}
+			off := sharedHalvingSlots[depth]
 			b.halvingGuardSlotsIR[blk] = off
 			b.halvingPreheaderInitsIR[guard.Preheader] = append(b.halvingPreheaderInitsIR[guard.Preheader], halvingGuardInit{
 				slot:     off,
@@ -2884,7 +3028,7 @@ func (b *backend) ensureCrossCallSpillSlotsIR() error {
 			}
 			if isStringType(value.Type) {
 				if _, ok := b.stringLengthSlotsIR[instruction.ID]; !ok {
-					offset, err := b.allocate(8)
+					offset, err := b.allocateStringLenSlot(instruction.ID)
 					if err != nil {
 						return err
 					}
@@ -4809,8 +4953,34 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 			if !hasLength || !hasCapacity {
 				return FormatError("slice phi has no descriptor slots")
 			}
+			b.emit(asm.LoadMem(asm.R0, asm.R10, scratch.length, asm.DWord))
+			if b.analysis != nil && b.scratchpad != nil && b.scratchpad.BarrierOffset > 0 {
+				if proof, ok := b.analysis.DynamicPhiSlicesIR[phi]; ok && proof.Backing != NoValue &&
+					proof.Length.IsInt64() && proof.Length.Min != proof.Length.Max && proof.Length.Max > 0 {
+					var ptrSlot int16
+					if backing, ok := b.makeSliceStorageIR[proof.Backing]; ok && backing.scratchMap != "" {
+						ptrSlot = backing.scratchPointer
+					} else if backing, ok := b.localsIR[proof.Backing]; ok && backing.scratchMap != "" {
+						ptrSlot = backing.scratchPointer
+					}
+					if ptrSlot != 0 {
+						widenMax := proof.Length.Max
+						if proof.CapacityUpper > 0 && proof.CapacityUpper < widenMax {
+							widenMax = proof.CapacityUpper
+						}
+						okLbl := b.newLabel("phi_len_ok")
+						b.emit(
+							asm.LoadMem(asm.R1, asm.R10, ptrSlot, asm.DWord),
+							asm.StoreMem(asm.R1, int16(b.scratchpad.BarrierOffset), asm.R0, asm.DWord),
+							asm.LoadMem(asm.R0, asm.R1, int16(b.scratchpad.BarrierOffset), asm.DWord),
+							asm.JLE.Imm(asm.R0, int32(widenMax), okLbl),
+							asm.Mov.Imm(asm.R0, int32(widenMax)),
+						)
+						b.mark(okLbl)
+					}
+				}
+			}
 			b.emit(
-				asm.LoadMem(asm.R0, asm.R10, scratch.length, asm.DWord),
 				asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord),
 				asm.LoadMem(asm.R0, asm.R10, scratch.capacity, asm.DWord),
 				asm.StoreMem(asm.R10, capacitySlot, asm.R0, asm.DWord),
@@ -5233,6 +5403,11 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				return nil
 			}
 		}
+		if instructionIR.Token == token.MUL && b.globals != nil {
+			if _, _, isROStructPtr := mir.RodataStructPtrGlobalForValue(b.irFunction, b.irFunction.Value(instructionIR.ID), b.globals); isROStructPtr {
+				return nil
+			}
+		}
 		if instructionIR.Token == token.MUL && operand.Def != nil && operand.Def.Operation == IROpFieldAddr && len(operand.Def.Args) == 1 && b.globals != nil {
 			if fieldPtr, isROFieldPtr := mir.RodataStructValFieldPtrForValue(b.irFunction, b.irFunction.Value(instructionIR.ID), b.globals); isROFieldPtr {
 				if fieldPtr.IsNil {
@@ -5397,18 +5572,25 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 					base := b.irFunction.Value(address.Def.Args[0])
 					if base != nil {
 						if proof, proven := check.DynamicSliceProofForValueIR(base, b.analysis); proven &&
-							proof.Low.Valid && !proof.Low.IsExact() &&
 							proof.Backing != NoValue {
 							backing := b.irFunction.Value(proof.Backing)
 							if backing != nil {
+								isScratch := false
 								if local, isLocal := b.localsIR[backing.ID]; isLocal && local.scratchMap != "" {
+									isScratch = true
+								} else if local, isMS := b.makeSliceStorageIR[backing.ID]; isMS && local.scratchMap != "" {
+									isScratch = true
+								}
+								if isScratch {
 									_ = b.loadIR(operandID, asm.R1)
 									b.emitScalarLoad(asm.R0, asm.R1, 0, instructionIR.Type)
 									return b.storeIR(instructionIR.ID, asm.R0)
 								}
 							}
-							if _, stackBacked := check.LocalStackPointerFactIR(backing, instructionIR, b.analysis, make(map[ValueID]bool)); stackBacked {
-								return FormatError("dynamic slice low offset cannot address local stack backing")
+							if proof.Low.Valid && !proof.Low.IsExact() {
+								if _, stackBacked := check.LocalStackPointerFactIR(backing, instructionIR, b.analysis, make(map[ValueID]bool)); stackBacked {
+									return FormatError("dynamic slice low offset cannot address local stack backing")
+								}
 							}
 						}
 					}
@@ -5657,6 +5839,36 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 		}
 		if isComplex(converted.Type) || isComplex(instructionIR.Type) {
 			return b.lowerComplexConvert(instructionIR, instructionIR.Args[0])
+		}
+		if isSliceType(converted.Type) && isSliceType(instructionIR.Type) &&
+			types.Identical(types.Unalias(converted.Type).Underlying(), types.Unalias(instructionIR.Type).Underlying()) {
+			if err := b.loadIR(converted.ID, asm.R0); err != nil {
+				return err
+			}
+			if err := b.storeIR(instructionIR.ID, asm.R0); err != nil {
+				return err
+			}
+			if lengthSlot, hasLen := b.sliceLengthSlotsIR[instructionIR.ID]; hasLen {
+				if converted.IsNil() {
+					b.emit(asm.StoreImm(asm.R10, lengthSlot, 0, asm.DWord))
+				} else {
+					if err := b.loadSliceDescriptorIR(converted.ID, "len", asm.R0); err != nil {
+						return err
+					}
+					b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
+				}
+			}
+			if capSlot, hasCap := b.sliceCapacitySlotsIR[instructionIR.ID]; hasCap {
+				if converted.IsNil() {
+					b.emit(asm.StoreImm(asm.R10, capSlot, 0, asm.DWord))
+				} else {
+					if err := b.loadSliceDescriptorIR(converted.ID, "cap", asm.R0); err != nil {
+						return err
+					}
+					b.emit(asm.StoreMem(asm.R10, capSlot, asm.R0, asm.DWord))
+				}
+			}
+			return nil
 		}
 		return b.lowerConvert(instructionIR)
 	case IROpCall:
@@ -9225,6 +9437,12 @@ func (b *backend) lowerBuiltinLenCap(call *InstructionIR, name string) error {
 		_ = b.storeIR(call.ID, asm.R0)
 		return nil
 	}
+	if _, spInfo, isROStructPtrSlice := mir.RodataStructPtrSliceGlobalForValue(b.irFunction, value, b.globals); isROStructPtrSlice {
+		b.emit(asm.LoadImm(asm.R0, int64(len(spInfo.Elems)), asm.DWord))
+		b.normalize(asm.R0, call.Type)
+		_ = b.storeIR(call.ID, asm.R0)
+		return nil
+	}
 	if _, hasDescriptor := b.sliceLengthSlotsIR[value.ID]; !hasDescriptor {
 		return FormatError("built-in %s requires a statically representable or proven bounded local slice", name)
 	}
@@ -9347,7 +9565,163 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 	if err := b.loadSliceDescriptorIR(base, "len", asm.R2); err != nil {
 		return err
 	}
+	isDynamicString := proof.FromString && proof.StringVal == ""
+	isDynamicSlice := proof.FromSlice && proof.Source.Backing == NoValue && stride == 1
+	isDynamicSrc := isDynamicString || isDynamicSlice
+	var dynStringVal *ValueIR
+	if isDynamicString {
+		dynStringVal = b.irValue(call.Call.Args[1])
+		if dynStringVal == nil || !isStringType(dynStringVal.Type) {
+			return FormatError("dynamic string append source is missing from module IR")
+		}
+		if stride != 1 {
+			return FormatError("dynamic string append requires byte elements")
+		}
+	}
+	loadDynSrcLen := func(reg asm.Register) error {
+		if isDynamicString {
+			return b.loadStringLength(dynStringVal, reg)
+		}
+		return b.loadSliceDescriptorIR(call.Call.Args[1], "len", reg)
+	}
+	isScratchBacking := false
+	var scratchPtrSlot int16
+	if proof.Base.Backing != NoValue {
+		if backing, ok := b.makeSliceStorageIR[proof.Base.Backing]; ok && backing.scratchMap != "" {
+			isScratchBacking = true
+			scratchPtrSlot = backing.scratchPointer
+		} else if backing, ok := b.localsIR[proof.Base.Backing]; ok && backing.scratchMap != "" {
+			isScratchBacking = true
+			scratchPtrSlot = backing.scratchPointer
+		}
+	}
 	done := b.newLabel("append_done")
+	if isScratchBacking || b.contract.Kind == ebpf.Syscall {
+		// Scratchpad-backed slices (PerCPUArray map values) and sleepable
+		// syscall stack buffers (Linux 6.6+) support verifier-bounded register
+		// offsets (0 <= len <= maximum) directly without unrolling every length.
+		b.emit(asm.JGT.Imm(asm.R2, int32(maximum), done))
+		if isDynamicSrc {
+			if err := loadDynSrcLen(asm.R4); err != nil {
+				return err
+			}
+			clampOK := b.newLabel("append_str_len_ok")
+			b.emit(
+				asm.JLE.Imm(asm.R4, int32(proof.AppendSize), clampOK),
+				asm.Mov.Imm(asm.R4, int32(proof.AppendSize)),
+			)
+			b.mark(clampOK)
+			if proof.NeedsCapCheck {
+				if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
+					return err
+				}
+				b.emit(
+					asm.Mov.Reg(asm.R5, asm.R2),
+					asm.Add.Reg(asm.R5, asm.R4),
+					asm.JGT.Reg(asm.R5, asm.R0, done),
+					asm.JGT.Imm(asm.R5, int32(proof.Base.CapacityUpper), done),
+				)
+			}
+			_ = b.loadIR(base, asm.R1)
+			b.emit(asm.Add.Reg(asm.R1, asm.R2))
+			if err := b.loadIR(call.Call.Args[1], asm.R3); err != nil {
+				return err
+			}
+			copyDone := b.newLabel("append_str_copy_done")
+			for index := int64(0); index < proof.AppendSize; index++ {
+				b.emit(
+					asm.JLE.Imm(asm.R4, int32(index), copyDone),
+					asm.LoadMem(asm.R0, asm.R3, int16(index), asm.Byte),
+					asm.StoreMem(asm.R1, int16(index), asm.R0, asm.Byte),
+				)
+			}
+			b.mark(copyDone)
+			b.emit(asm.Add.Reg(asm.R2, asm.R4))
+			if isScratchBacking && proof.FromSlice && b.scratchpad != nil && b.scratchpad.BarrierOffset > 0 && scratchPtrSlot != 0 {
+				// Route the updated slice length through the per-CPU scratchpad
+				// map value so the Linux BPF verifier widens exact-constant
+				// branches into one [0, maxLen] abstract state.
+				widenMax := proof.Base.CapacityUpper
+				if proof.Result.Length.IsInt64() && proof.Result.Length.Max > 0 && proof.Result.Length.Max < widenMax {
+					widenMax = proof.Result.Length.Max
+				}
+				b.emit(
+					asm.LoadMem(asm.R0, asm.R10, scratchPtrSlot, asm.DWord),
+					asm.StoreMem(asm.R0, int16(b.scratchpad.BarrierOffset), asm.R2, asm.DWord),
+					asm.LoadMem(asm.R2, asm.R0, int16(b.scratchpad.BarrierOffset), asm.DWord),
+					asm.JGT.Imm(asm.R2, int32(widenMax), done),
+				)
+			}
+			b.mark(done)
+			_ = b.loadIR(base, asm.R0)
+			_ = b.storeIR(call.ID, asm.R0)
+			b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R2, asm.DWord))
+			if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
+				return err
+			}
+			b.emit(asm.StoreMem(asm.R10, capacitySlot, asm.R0, asm.DWord))
+			return nil
+		}
+		if proof.NeedsCapCheck {
+			if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
+				return err
+			}
+			b.emit(
+				asm.Mov.Reg(asm.R4, asm.R2),
+				asm.Add.Imm(asm.R4, int32(proof.AppendSize)),
+				asm.JGT.Reg(asm.R4, asm.R0, done),
+				asm.JGT.Imm(asm.R4, int32(proof.Base.CapacityUpper), done),
+			)
+		}
+		_ = b.loadIR(base, asm.R1)
+		if stride > 1 {
+			b.emit(asm.Mul.Imm(asm.R2, int32(stride)))
+		}
+		b.emit(asm.Add.Reg(asm.R1, asm.R2))
+		if proof.FromString {
+			for index := int64(0); index < proof.AppendSize; index++ {
+				b.emit(asm.StoreImm(asm.R1, int16(index*stride), int64(proof.StringVal[index]), asm.Byte))
+			}
+		} else if proof.FromSlice {
+			_ = b.loadIR(call.Call.Args[1], asm.R3)
+			for index := int64(0); index < proof.AppendSize; index++ {
+				off := index * stride
+				if isDescriptorSliceElement(proof.Base.Element) {
+					b.emitDescriptorElementCopy(asm.R1, asm.R3, int16(off), int16(off), stride)
+				} else {
+					b.emit(
+						asm.LoadMem(asm.R0, asm.R3, int16(off), b.scalarSize(proof.Base.Element)),
+						asm.StoreMem(asm.R1, int16(off), asm.R0, b.scalarSize(proof.Base.Element)),
+					)
+				}
+			}
+		} else {
+			for index, valueID := range call.Call.Args[1:] {
+				offset := int64(index) * stride
+				if isDescriptorSliceElement(proof.Base.Element) {
+					if err := b.emitDescriptorElementStore(asm.R1, int16(offset), valueID, proof.Base.Element); err != nil {
+						return err
+					}
+				} else {
+					_ = b.loadIR(valueID, asm.R0)
+					b.normalize(asm.R0, proof.Base.Element)
+					b.emit(asm.StoreMem(asm.R1, int16(offset), asm.R0, b.scalarSize(proof.Base.Element)))
+				}
+			}
+		}
+		b.mark(done)
+		_ = b.loadIR(base, asm.R0)
+		_ = b.storeIR(call.ID, asm.R0)
+		if err := b.loadSliceDescriptorIR(base, "len", asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.Add.Imm(asm.R0, int32(proof.AppendSize)), asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
+		if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.StoreMem(asm.R10, capacitySlot, asm.R0, asm.DWord))
+		return nil
+	}
 	if proof.NeedsCapCheck {
 		if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
 			return err
@@ -9360,13 +9734,36 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 		)
 	}
 	_ = b.loadIR(base, asm.R1)
-	if proof.FromSlice {
+	if proof.FromSlice || isDynamicSrc {
 		_ = b.loadIR(call.Call.Args[1], asm.R3)
+	}
+	if isDynamicSrc {
+		if err := loadDynSrcLen(asm.R4); err != nil {
+			return err
+		}
+		clampOK := b.newLabel("append_str_len_ok")
+		b.emit(
+			asm.JLE.Imm(asm.R4, int32(proof.AppendSize), clampOK),
+			asm.Mov.Imm(asm.R4, int32(proof.AppendSize)),
+		)
+		b.mark(clampOK)
 	}
 	for length := minimum; length <= maximum; length++ {
 		next := b.newLabel("append_next")
 		b.emit(asm.JNE.Imm(asm.R2, int32(length), next))
-		if proof.FromString {
+		if isDynamicSrc {
+			for index := int64(0); index < proof.AppendSize; index++ {
+				destinationOffset := (length + index) * stride
+				if destinationOffset < 0 || destinationOffset > math.MaxInt16 {
+					return FormatError("dynamic append element exceeds the stack addressing range")
+				}
+				b.emit(
+					asm.JLE.Imm(asm.R4, int32(index), done),
+					asm.LoadMem(asm.R0, asm.R3, int16(index), asm.Byte),
+					asm.StoreMem(asm.R1, int16(destinationOffset), asm.R0, asm.Byte),
+				)
+			}
+		} else if proof.FromString {
 			for index := int64(0); index < proof.AppendSize; index++ {
 				destinationOffset := (length + index) * stride
 				if destinationOffset < 0 || destinationOffset > math.MaxInt16 {
@@ -9417,10 +9814,14 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 	b.mark(done)
 	_ = b.loadIR(base, asm.R0)
 	_ = b.storeIR(call.ID, asm.R0)
-	if err := b.loadSliceDescriptorIR(base, "len", asm.R0); err != nil {
-		return err
+	if isDynamicSrc {
+		b.emit(asm.Add.Reg(asm.R2, asm.R4), asm.StoreMem(asm.R10, lengthSlot, asm.R2, asm.DWord))
+	} else {
+		if err := b.loadSliceDescriptorIR(base, "len", asm.R0); err != nil {
+			return err
+		}
+		b.emit(asm.Add.Imm(asm.R0, int32(proof.AppendSize)), asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
 	}
-	b.emit(asm.Add.Imm(asm.R0, int32(proof.AppendSize)), asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
 	if err := b.loadSliceDescriptorIR(base, "cap", asm.R0); err != nil {
 		return err
 	}
@@ -9788,87 +10189,102 @@ func matchByteSwapIR(fn *FunctionIR, op *InstructionIR) (*ValueIR, int, bool) {
 			return lanes, false
 		}
 		if v.Def != nil && v.Def.Operation == IROpBinOp && len(v.Def.Args) == 2 {
-			switch v.Def.Token {
-			case token.OR:
-				l, lok := eval(v.Def.Args[0], depth+1)
-				if !lok {
-					return lanes, false
+			savedRoot := root
+			evalBinOp := func() ([8]int8, bool) {
+				var res [8]int8
+				for i := range res {
+					res[i] = laneZero
 				}
-				r, rok := eval(v.Def.Args[1], depth+1)
-				if !rok {
-					return lanes, false
-				}
-				for i := 0; i < numBytes; i++ {
-					switch {
-					case l[i] == laneZero:
-						lanes[i] = r[i]
-					case r[i] == laneZero:
-						lanes[i] = l[i]
-					case l[i] == r[i] && l[i] >= 0:
-						lanes[i] = l[i]
-					default:
-						return lanes, false
+				switch v.Def.Token {
+				case token.OR:
+					l, lok := eval(v.Def.Args[0], depth+1)
+					if !lok {
+						return res, false
 					}
-				}
-				return lanes, true
-			case token.AND:
-				var exprID ValueID
-				var mask uint64
-				if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[1])); ok {
-					exprID, mask = v.Def.Args[0], uint64(c)
-				} else if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[0])); ok {
-					exprID, mask = v.Def.Args[1], uint64(c)
-				} else {
-					return lanes, false
-				}
-				sub, ok := eval(exprID, depth+1)
-				if !ok {
-					return lanes, false
-				}
-				for i := 0; i < numBytes; i++ {
-					b := (mask >> (8 * i)) & 0xff
-					switch b {
-					case 0xff:
-						lanes[i] = sub[i]
-					case 0x00:
-						lanes[i] = laneZero
-					default:
-						if sub[i] == laneZero {
-							lanes[i] = laneZero
-						} else {
-							return lanes, false
-						}
+					r, rok := eval(v.Def.Args[1], depth+1)
+					if !rok {
+						return res, false
 					}
-				}
-				return lanes, true
-			case token.SHL, token.SHR:
-				shift, ok := constantInt64ValueIR(fn.Value(v.Def.Args[1]))
-				if !ok || shift < 0 || shift%8 != 0 || shift >= int64(width) {
-					return lanes, false
-				}
-				sub, ok := eval(v.Def.Args[0], depth+1)
-				if !ok {
-					return lanes, false
-				}
-				byteShift := int(shift / 8)
-				if v.Def.Token == token.SHL {
 					for i := 0; i < numBytes; i++ {
-						if i >= byteShift {
-							lanes[i] = sub[i-byteShift]
-						} else {
-							lanes[i] = laneZero
+						switch {
+						case l[i] == laneZero:
+							res[i] = r[i]
+						case r[i] == laneZero:
+							res[i] = l[i]
+						case l[i] == r[i] && l[i] >= 0:
+							res[i] = l[i]
+						default:
+							return res, false
 						}
 					}
-				} else {
+					return res, true
+				case token.AND:
+					var exprID ValueID
+					var mask uint64
+					if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[1])); ok {
+						exprID, mask = v.Def.Args[0], uint64(c)
+					} else if c, ok := constantInt64ValueIR(fn.Value(v.Def.Args[0])); ok {
+						exprID, mask = v.Def.Args[1], uint64(c)
+					} else {
+						return res, false
+					}
+					sub, ok := eval(exprID, depth+1)
+					if !ok {
+						return res, false
+					}
 					for i := 0; i < numBytes; i++ {
-						if i+byteShift < numBytes {
-							lanes[i] = sub[i+byteShift]
-						} else {
-							lanes[i] = laneZero
+						b := (mask >> (8 * i)) & 0xff
+						switch b {
+						case 0xff:
+							res[i] = sub[i]
+						case 0x00:
+							res[i] = laneZero
+						default:
+							if sub[i] == laneZero {
+								res[i] = laneZero
+							} else {
+								return res, false
+							}
 						}
 					}
+					return res, true
+				case token.SHL, token.SHR:
+					shift, ok := constantInt64ValueIR(fn.Value(v.Def.Args[1]))
+					if !ok || shift < 0 || shift%8 != 0 || shift >= int64(width) {
+						return res, false
+					}
+					sub, ok := eval(v.Def.Args[0], depth+1)
+					if !ok {
+						return res, false
+					}
+					byteShift := int(shift / 8)
+					if v.Def.Token == token.SHL {
+						for i := 0; i < numBytes; i++ {
+							if i >= byteShift {
+								res[i] = sub[i-byteShift]
+							} else {
+								res[i] = laneZero
+							}
+						}
+					} else {
+						for i := 0; i < numBytes; i++ {
+							if i+byteShift < numBytes {
+								res[i] = sub[i+byteShift]
+							} else {
+								res[i] = laneZero
+							}
+						}
+					}
+					return res, true
 				}
-				return lanes, true
+				return res, false
+			}
+			if res, ok := evalBinOp(); ok {
+				return res, true
+			}
+			root = savedRoot
+			if depth == 0 {
+				return lanes, false
 			}
 		}
 		if root == nil {
@@ -10188,9 +10604,15 @@ func (b *backend) allocateCallFramesIR(site *InstructionIR, targets []*FunctionI
 		if layout.Arguments.Size <= 0 {
 			return FormatError("frame ABI call has an empty argument frame")
 		}
-		argumentOffset, err := b.allocateAligned(layout.Arguments.Size, layout.Arguments.Alignment)
-		if err != nil {
-			return err
+		var argumentOffset int16
+		if b.sharedCallArgFrame.size >= layout.Arguments.Size && b.sharedCallArgFrame.offset != 0 {
+			argumentOffset = b.sharedCallArgFrame.offset
+		} else {
+			var err error
+			argumentOffset, err = b.allocateAligned(layout.Arguments.Size, layout.Arguments.Alignment)
+			if err != nil {
+				return err
+			}
 		}
 		storage := callFrameStorage{layout: layout, arguments: localStorage{offset: argumentOffset, size: layout.Arguments.Size}}
 		if layout.HasResults {

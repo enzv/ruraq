@@ -97,28 +97,29 @@ func (v *Value) String() string {
 
 // Func records one reachable function and its values, blocks, calls, and analyses.
 type Func struct {
-	ID         int
-	Name       string
-	RelName    string
-	PkgPath    string
-	Signature  *types.Signature
-	Object     *types.Func
-	Pos        token.Pos
-	Synthetic  string
-	Origin     *Func
-	OriginExt  *ExternalFunc
-	TypeArgs   []types.Type
-	TypeParams *types.TypeParamList
-	Parent     *Func
-	Syntax     ast.Node
-	Params     []ValueID
-	FreeVars   []ValueID
-	Values     []*Value
-	Blocks     []*Block
-	Recover    *Block
-	Source     *SourcePackage
-	Calls      []*CallEdge
-	Effects    EffectSummary
+	ID           int
+	Name         string
+	RelName      string
+	PkgPath      string
+	Signature    *types.Signature
+	Object       *types.Func
+	Pos          token.Pos
+	Synthetic    string
+	Origin       *Func
+	OriginExt    *ExternalFunc
+	TypeArgs     []types.Type
+	TypeParams   *types.TypeParamList
+	Parent       *Func
+	Syntax       ast.Node
+	Params       []ValueID
+	FreeVars     []ValueID
+	Values       []*Value
+	Blocks       []*Block
+	Recover      *Block
+	Source       *SourcePackage
+	Calls        []*CallEdge
+	Effects      EffectSummary
+	NoPanicDefer bool
 
 	BoundedRecursionIR map[*Inst]BoundedRecursiveCall
 }
@@ -623,10 +624,16 @@ func (v *verifier) funcIR(fn *Func) {
 		case ValInvalid:
 			bad = true
 		}
-		v.req(!bad, "bad val")
+		if bad {
+			v.req(false, fmt.Sprintf("bad value %d (%s, kind %d) in %s", id, val.Name, val.Kind, v.fnName))
+			return
+		}
 		seenU := map[*Inst]bool{}
 		for _, u := range val.Users {
-			v.req(!seenU[u] && u != nil && v.blocks[u.Block] && slices.Contains(u.Args, id), "bad user")
+			if seenU[u] || u == nil || !v.blocks[u.Block] || !slices.Contains(u.Args, id) {
+				v.req(false, fmt.Sprintf("bad user of value %d in %s: %v", id, v.fnName, u))
+				return
+			}
 			seenU[u] = true
 		}
 	}
@@ -926,6 +933,16 @@ func ReplaceValueUses(fn *Func, oldID, newID ValueID) {
 func RebuildValueUsers(fn *Func) {
 	if fn == nil {
 		return
+	}
+	for _, block := range fn.Blocks {
+		for _, in := range block.Instructions {
+			if in.Operation == OpPhi {
+				in.Args = in.Args[:0]
+				for _, edge := range in.PhiEdges {
+					in.Args = append(in.Args, edge.Value)
+				}
+			}
+		}
 	}
 	for _, v := range fn.Values {
 		if v != nil {

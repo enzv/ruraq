@@ -213,6 +213,11 @@ func (b *backend) lowerIndexAddrIR(address *InstructionIR) error {
 		}
 		elementType = array.Elem()
 	case *types.Slice:
+		if b.globals != nil {
+			if _, _, isROStructPtrSlice := mir.RodataStructPtrSliceGlobalForValue(b.irFunction, base, b.globals); isROStructPtrSlice {
+				return nil
+			}
+		}
 		if _, ok := staticSliceLayoutOfIR(b.irFunction, base, make(map[ValueID]bool)); !ok {
 			if _, hasDescriptor := b.sliceLengthSlotsIR[base.ID]; !hasDescriptor {
 				return FormatError("slice access requires fixed or proven bounded local backing storage")
@@ -377,21 +382,14 @@ func (b *backend) lowerSliceIR(slice *InstructionIR) error {
 		}
 		if check.SliceFeedsStringConversionIR(b.irFunction.Value(slice.ID)) {
 			lengthSlot, hasLength := b.sliceLengthSlotsIR[slice.ID]
-			if !hasLength {
+			capacitySlot, hasCapacity := b.sliceCapacitySlotsIR[slice.ID]
+			if !hasLength || !hasCapacity {
 				var err error
-				lengthSlot, err = b.allocate(8)
+				lengthSlot, capacitySlot, err = b.allocateSliceDescSlots(slice.ID)
 				if err != nil {
 					return err
 				}
 				b.sliceLengthSlotsIR[slice.ID] = lengthSlot
-			}
-			capacitySlot, hasCapacity := b.sliceCapacitySlotsIR[slice.ID]
-			if !hasCapacity {
-				var err error
-				capacitySlot, err = b.allocate(8)
-				if err != nil {
-					return err
-				}
 				b.sliceCapacitySlotsIR[slice.ID] = capacitySlot
 			}
 			b.emit(
@@ -608,6 +606,10 @@ func (b *backend) loadSliceDescriptorIR(id ValueID, builtin string, register asm
 		b.emit(asm.LoadImm(register, int64(len(ssInfo.Elems)), asm.DWord))
 		return nil
 	}
+	if _, spInfo, isROStructPtrSlice := mir.RodataStructPtrSliceGlobalForValue(b.irFunction, value, b.globals); isROStructPtrSlice {
+		b.emit(asm.LoadImm(register, int64(len(spInfo.Elems)), asm.DWord))
+		return nil
+	}
 	if view, ok := b.analysis.PacketsIR[id]; ok {
 		if view.Root == NoValue {
 			return FormatError("packet view has no translated root")
@@ -725,6 +727,11 @@ func (b *backend) lowerIndexIR(index *InstructionIR) error {
 		}
 		elementType = sourceType.Elem()
 	case *types.Slice:
+		if b.globals != nil {
+			if _, _, isROStructPtrSlice := mir.RodataStructPtrSliceGlobalForValue(b.irFunction, base, b.globals); isROStructPtrSlice {
+				return nil
+			}
+		}
 		if _, ok := staticSliceLayoutOfIR(b.irFunction, base, make(map[ValueID]bool)); !ok {
 			if _, ok := b.sliceLengthSlotsIR[base.ID]; !ok {
 				return FormatError("slice value has no fixed or bounded compiler-owned backing storage")
@@ -2414,11 +2421,7 @@ func (b *backend) allocateByteSliceBacking(value *ValueIR, maximum int64) error 
 		return err
 	}
 	b.byteSliceStorageIR[value.ID] = localStorage{offset: offset, size: storageSize}
-	lengthOffset, err := b.allocate(8)
-	if err != nil {
-		return err
-	}
-	capacityOffset, err := b.allocate(8)
+	lengthOffset, capacityOffset, err := b.allocateSliceDescSlots(value.ID)
 	if err != nil {
 		return err
 	}
@@ -2719,7 +2722,10 @@ func (b *backend) lowerStringIndexIR(instruction *InstructionIR) error {
 			return FormatError("constant string byte index exceeds the proven backing bound")
 		}
 		if offset >= maximum {
-			if minLen, ok := check.DominatingStringLenLowerBoundIR(b.irFunction, instruction, stringValue.ID); ok && minLen > offset {
+			if (b.analysis != nil && b.analysis.IndexValueProofsIR[instruction]) || func() bool {
+				minLen, ok := check.DominatingStringLenLowerBoundIR(b.irFunction, instruction, stringValue.ID)
+				return ok && minLen > offset
+			}() {
 				// Dynamically unreachable branch guarded by len(s) > offset while
 				// static backing maxLen <= offset; emit safe zero to satisfy verifier.
 				b.emit(asm.Mov.Imm(asm.R0, 0))

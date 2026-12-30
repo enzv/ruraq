@@ -354,8 +354,8 @@ func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, 
 		switch {
 		case pkg == "os" && call.StaticResolution.Contract != exactContractTaskIdentity, pkg == "fmt", pkg == "log", pkg == "net/http", pkg == "crypto/tls":
 			errf("%s.%s requires userspace", pkg, nm)
-		case pkg == "log/slog" && (nm == "New" || nm == "SetDefault"):
-			errf("log/slog.%s requires Go runtime semantics", nm)
+		case pkg == "log/slog" && nm == "SetDefault":
+			errf("log/slog.SetDefault mutates process-wide runtime state; use a local logger from slog.New")
 		case pkg == "time" && nm != "AfterFunc":
 			if _, ok := resolveTimeStdlibOperationIR(call.StaticExt); !ok {
 				errf("time.%s requires Go runtime semantics because eBPF has no wall-clock calendar semantics", nm)

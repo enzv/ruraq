@@ -1159,6 +1159,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			if _, _, isROStrSlice := mir.RodataStringSliceGlobalForValue(function, function.Value(instruction.ID), analysis.Globals); isROStrSlice {
 				return nil
 			}
+			if _, _, isROStructPtr := mir.RodataStructPtrGlobalForValue(function, function.Value(instruction.ID), analysis.Globals); isROStructPtr {
+				return nil
+			}
 			if _, supported := analysis.KernelFieldsIR[instruction]; supported {
 				return nil
 			}
@@ -1568,6 +1571,10 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 		}
 		source := function.Value(instruction.Args[0])
 		if semanticStringConversionIR(instruction, source, analysis) {
+			return nil
+		}
+		if instruction.Operation == IROpChangeType && source != nil && isSliceType(source.Type) &&
+			types.Identical(types.Unalias(source.Type).Underlying(), types.Unalias(instruction.Type).Underlying()) {
 			return nil
 		}
 		if source == nil || !types.ConvertibleTo(source.Type, instruction.Type) ||
@@ -3016,7 +3023,7 @@ func validateSemanticCallIR(module *ModuleIR, function *FunctionIR, instruction 
 		if isKernelSeqInvocationIR(function, call.Value, module.SourcePackagePath) {
 			return nil
 		}
-		return semanticError(fset, instruction.Position, rejectProof, "callee has no statically proven FunctionIR target")
+		return semanticError(fset, instruction.Position, rejectProof, "call target is not statically resolvable: callee has no statically proven FunctionIR target")
 	}
 	if _, reachable := functions[target]; !reachable {
 		return semanticError(fset, instruction.Position, rejectProof, fmt.Sprintf("callee %s is not in the reachable compilation graph", qualifiedFunctionIR(target)))
@@ -3105,7 +3112,7 @@ func isKernelSeqInvocationIR(function *FunctionIR, valueID ValueID, packagePath 
 
 func validateFiniteStaticCallTargetsIR(module *ModuleIR, function *FunctionIR, instruction *InstructionIR, call *CallCommonIR, functions map[*FunctionIR]struct{}, fset *token.FileSet, analysis *functionAnalysis) error {
 	if module == nil || function == nil || instruction == nil || call == nil || len(call.StaticTargets) < 2 {
-		return semanticError(fset, instruction.Position, rejectProof, "callee has no statically proven FunctionIR target")
+		return semanticError(fset, instruction.Position, rejectProof, "call target is not statically resolvable: callee has no statically proven FunctionIR target")
 	}
 	if len(call.ExternalTargets) != 0 {
 		return semanticError(fset, instruction.Position, rejectProof, "call target set includes an external function without a supported static representation")
@@ -3363,6 +3370,12 @@ func semanticStaticSliceValueProofIR(function *FunctionIR, value *ValueIR, analy
 	}
 	if value.Def == nil {
 		return dynamicSliceProofIR{}, false
+	}
+	if value.Def.Operation == IROpChangeType && len(value.Def.Args) == 1 && isSliceType(value.Type) {
+		if src := function.Value(value.Def.Args[0]); src != nil && isSliceType(src.Type) &&
+			types.Identical(types.Unalias(src.Type).Underlying(), types.Unalias(value.Type).Underlying()) {
+			return semanticStaticSliceValueProofIR(function, src, analysis, visiting, memo)
+		}
 	}
 	if proof, ok := analysis.DynamicSliceBoundsIR[value.Def]; ok {
 		return proof, true
@@ -4015,8 +4028,8 @@ func validateSemanticStdlibCallIR(instruction *InstructionIR, analysis *function
 	case exactContractFNV:
 		return true, rejectProof, ValidateHasher(instruction, analysis)
 	}
-	if external.PkgPath == "log/slog" && (external.Name == "New" || external.Name == "SetDefault") {
-		return true, rejectRuntime, FormatError("log/slog.%s requires Go runtime semantics", external.Name)
+	if external.PkgPath == "log/slog" && external.Name == "SetDefault" {
+		return true, rejectRuntime, FormatError("log/slog.SetDefault mutates process-wide runtime state; use a local logger from slog.New")
 	}
 	if (external.PkgPath == "fmt" || external.PkgPath == "log") &&
 		(external.Name == "Print" || external.Name == "Println" || external.Name == "Printf") {
@@ -4060,6 +4073,39 @@ func validateComplexBuiltinIR(instruction *InstructionIR) error {
 	return nil
 }
 
+// CheckDisallowedStdlibCallsIR scans reachable module functions after
+// specialization and reports clear diagnostics for still-reachable stdlib
+// runtime calls (e.g. time.Time.AppendFormat or encoding/json.Encoder.Encode)
+// before lower-level global/pointer layout passes run.
+func CheckDisallowedStdlibCallsIR(module *mir.Module) error {
+	if module == nil {
+		return nil
+	}
+	for _, fn := range module.Functions {
+		if fn == nil || fn.Source == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != IROpCall || inst.Call == nil || inst.Call.StaticExt == nil {
+					continue
+				}
+				ext := inst.Call.StaticExt
+				if ext.PkgPath == "time" && (ext.Name == "AppendFormat" || ext.Name == "Format" || ext.Name == "AppendText" || ext.Name == "MarshalText" || ext.Name == "MarshalJSON") {
+					return sourceError(fn.Source.Fset, inst.Position, "time.Time formatting requires userspace timezone tables; omit slog.TimeKey via slog.HandlerOptions.ReplaceAttr or pass zero time.Time{} in slog.NewRecord (requires Go runtime semantics)")
+				}
+				if (ext.PkgPath == "encoding/json" || ext.PkgPath == "encoding/json/v2") && (ext.Name == "Encode" || ext.Name == "Marshal" || ext.Name == "MarshalIndent") {
+					return sourceError(fn.Source.Fset, inst.Position, "encoding/json serialization requires Go runtime reflection (requires Go runtime semantics)")
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func resolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool) {
 	if operation, ok := syncAtomicOperationObject(functionObject(function)); ok {
 		name := "sync/atomic." + operation
@@ -4074,15 +4120,37 @@ func resolveSemanticOperationIR(function *ExternalFunc) (semanticOperation, bool
 		return semanticOperation{}, false
 	}
 	switch function.PkgPath {
+	case "reflect":
+		if function.Name == "ValueOf" || function.Name == "TypeOf" {
+			return semanticOperation{reason: "reflect." + function.Name + " requires Go runtime reflection"}, true
+		}
+	case "encoding/json", "encoding/json/v2":
+		if function.Name == "Encode" || function.Name == "Marshal" || function.Name == "MarshalIndent" {
+			return semanticOperation{reason: "encoding/json serialization requires Go runtime reflection"}, true
+		}
+	case "sync":
+		if function.Signature != nil && function.Signature.Recv() != nil && mir.IsNamedPointerType(function.Signature.Recv().Type(), "sync", "Pool") && (function.Name == "Get" || function.Name == "Put") {
+			return semanticOperation{reason: "sync.Pool requires an immutable static New factory and non-escaping values"}, true
+		}
+	case "time":
+		if function.Name == "AppendFormat" || function.Name == "Format" || function.Name == "AppendText" || function.Name == "MarshalText" || function.Name == "MarshalJSON" {
+			return semanticOperation{reason: "time.Time formatting requires userspace timezone tables; omit slog.TimeKey via slog.HandlerOptions.ReplaceAttr or pass zero time.Time{} in slog.NewRecord"}, true
+		}
+	case "runtime":
+		if function.Name == "CallersFrames" || function.Name == "Next" && function.Signature != nil && function.Signature.Recv() != nil && mir.IsNamedPointerType(function.Signature.Recv().Type(), "runtime", "Frames") {
+			return semanticOperation{reason: "runtime stack frames require userspace stack metadata"}, true
+		}
 	case "context":
 		if function.Name == "TODO" {
 			return semanticOperation{reason: "slog.LogAttrs context must be nil or context.Background() in eBPF"}, true
 		}
 	case "log/slog":
-		if function.Name == "New" || function.Name == "SetDefault" {
-			return semanticOperation{reason: "log/slog." + function.Name + " requires Go runtime semantics"}, true
+		if function.Name == "SetDefault" {
+			return semanticOperation{reason: "log/slog.SetDefault mutates process-wide runtime state; use a local logger from slog.New"}, true
 		}
-	case "fmt", "log":
+	case "fmt":
+		return semanticOperation{reason: "fmt." + function.Name + " requires Go runtime formatting semantics"}, true
+	case "log":
 		if function.Name == "Print" || function.Name == "Println" || function.Name == "Printf" {
 			return semanticOperation{reason: function.PkgPath + "." + function.Name + " requires Go runtime semantics; use log/slog or println"}, true
 		}
@@ -6495,7 +6563,12 @@ func slogUnboxIR(value *ValueIR, consumed map[*InstructionIR]bool) *ValueIR {
 				consumed[value.Def] = true
 			}
 			value = value.Function.Value(value.Def.Args[0])
-		case IROpChangeInterface, IROpChangeType, IROpConvert:
+		case IROpChangeInterface, IROpChangeType:
+			value = value.Function.Value(value.Def.Args[0])
+		case IROpConvert:
+			if isStringType(value.Type) {
+				return value
+			}
 			value = value.Function.Value(value.Def.Args[0])
 		default:
 			return value

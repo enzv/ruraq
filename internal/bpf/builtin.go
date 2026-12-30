@@ -2706,8 +2706,8 @@ func checkDisallowedLogCall(callee *ExternalFunc) error {
 	if callee == nil {
 		return nil
 	}
-	if callee.PkgPath == "log/slog" && (callee.Name == "New" || callee.Name == "SetDefault") {
-		return FormatError("log/slog.%s requires Go runtime semantics", callee.Name)
+	if callee.PkgPath == "log/slog" && callee.Name == "SetDefault" {
+		return FormatError("log/slog.SetDefault mutates process-wide runtime state; use a local logger from slog.New")
 	}
 	if (callee.PkgPath == "fmt" || callee.PkgPath == "log") &&
 		(callee.Name == "Print" || callee.Name == "Println" || callee.Name == "Printf") {
@@ -2741,7 +2741,7 @@ func preflightSlogCalls(entry *FunctionIR, _ sourcePackageMap) error {
 				if err := checkDisallowedLogCall(callee); err != nil {
 					return slogSourceError(function, instruction.Position, err)
 				}
-				if callee != nil && callee.PkgPath == "log/slog" {
+				if callee != nil && callee.PkgPath == "log/slog" && callee.Signature != nil && callee.Signature.Recv() == nil {
 					if callee.Name == "LogAttrs" && len(call.Args) != 0 && !check.SlogContextIsBackgroundIR(function.Value(call.Args[0])) {
 						return slogSourceError(function, instruction.Position, FormatError("slog.LogAttrs context must be nil or context.Background() in eBPF"))
 					}

@@ -483,32 +483,730 @@ func DecomposeMIR(fn *mir.Func) int {
 		return 0
 	}
 	mir.RebuildValueUsers(fn)
-	changed := decomposeUser(fn, nil, nil)
+	changed := decomposeAggregateFields(fn)
+	changed += decomposeAggregateCopies(fn)
+	changed += decomposeAggregatePhiStoresIR(fn)
+	changed += eraseWriteOnlyAllocsIR(fn)
+	changed += splitLocalAggregateAllocsIR(fn)
+	changed += decomposeUser(fn, nil, nil)
 	changed += decomposeBuiltin(fn)
+	changed += eraseWriteOnlyAllocsIR(fn)
 	return changed
+}
+
+func isZeroSizedIRType(t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	switch u := types.Unalias(t).Underlying().(type) {
+	case *types.Array:
+		return u.Len() == 0 || isZeroSizedIRType(u.Elem())
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if !isZeroSizedIRType(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// splitLocalAggregateAllocsIR splits non-escaping local struct and small array
+// (<= 8 elements) OpAlloc instructions into one OpAlloc per accessed
+// field/element whenever every user is a direct OpFieldAddr (struct) or
+// constant-index OpIndexAddr (array). This lets decomposeUser promote
+// individual scalar/interface/function/slice fields into SSA registers.
+func splitLocalAggregateAllocsIR(fn *mir.Func) int {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return 0
+	}
+	total := 0
+	for range 6 {
+		changed := 0
+		deadUsers := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			var newInsts []*mir.Inst
+			blkChanged := false
+			for _, inst := range blk.Instructions {
+				if deadUsers[inst] {
+					blkChanged = true
+					continue
+				}
+				if inst.Operation != mir.OpAlloc || inst.ID == mir.NoValue {
+					newInsts = append(newInsts, inst)
+					continue
+				}
+				val := fn.Value(inst.ID)
+				if val == nil || val.Type == nil || len(val.Users) == 0 {
+					newInsts = append(newInsts, inst)
+					continue
+				}
+				ptr, ok := types.Unalias(val.Type).Underlying().(*types.Pointer)
+				if !ok {
+					newInsts = append(newInsts, inst)
+					continue
+				}
+				elem := types.Unalias(ptr.Elem()).Underlying()
+				var fieldTypes map[int]types.Type
+				var userIdx map[*mir.Inst]int
+				canSplit := true
+				switch agg := elem.(type) {
+				case *types.Struct:
+					if agg.NumFields() == 0 || agg.NumFields() > 16 {
+						canSplit = false
+						break
+					}
+					fieldTypes = make(map[int]types.Type)
+					userIdx = make(map[*mir.Inst]int, len(val.Users))
+					for _, u := range val.Users {
+						if u.Operation != mir.OpFieldAddr || u.ID == mir.NoValue || len(u.Args) < 1 || u.Args[0] != inst.ID || u.FieldIdx < 0 || u.FieldIdx >= agg.NumFields() {
+							canSplit = false
+							break
+						}
+						ft := agg.Field(u.FieldIdx).Type()
+						if isZeroSizedIRType(ft) {
+							canSplit = false
+							break
+						}
+						fieldTypes[u.FieldIdx] = ft
+						userIdx[u] = u.FieldIdx
+					}
+				case *types.Array:
+					if agg.Len() <= 0 || agg.Len() > 8 || isZeroSizedIRType(agg.Elem()) {
+						canSplit = false
+						break
+					}
+					fieldTypes = make(map[int]types.Type)
+					userIdx = make(map[*mir.Inst]int, len(val.Users))
+					for _, u := range val.Users {
+						if u.Operation != mir.OpIndexAddr || u.ID == mir.NoValue || len(u.Args) < 2 || u.Args[0] != inst.ID {
+							canSplit = false
+							break
+						}
+						c, isConst := mir.ConstantInt64(fn, u.Args[1])
+						if !isConst || c < 0 || c >= agg.Len() {
+							canSplit = false
+							break
+						}
+						if uv := fn.Value(u.ID); uv != nil {
+							for _, uu := range uv.Users {
+								if uu == nil {
+									continue
+								}
+								if uu.Operation == mir.OpConvert || uu.Operation == mir.OpChangeType || uu.Operation == mir.OpSlice {
+									canSplit = false
+									break
+								}
+								if uu.Operation == mir.OpCall && uu.Call != nil && (uu.Call.Builtin == "Slice" || uu.Call.Builtin == "Add" || (uu.Call.StaticExt != nil && uu.Call.StaticExt.PkgPath == "unsafe")) {
+									canSplit = false
+									break
+								}
+							}
+							if !canSplit {
+								break
+							}
+						}
+						idx := int(c)
+						fieldTypes[idx] = agg.Elem()
+						userIdx[u] = idx
+					}
+				default:
+					canSplit = false
+				}
+				if !canSplit || len(fieldTypes) == 0 {
+					newInsts = append(newInsts, inst)
+					continue
+				}
+				// Sort accessed indices deterministically.
+				indices := make([]int, 0, len(fieldTypes))
+				for idx := range fieldTypes {
+					indices = append(indices, idx)
+				}
+				sort.Ints(indices)
+				subAllocs := make(map[int]mir.ValueID, len(indices))
+				for _, idx := range indices {
+					pt := types.NewPointer(fieldTypes[idx])
+					subID := mir.ValueID(len(fn.Values))
+					subInst := &mir.Inst{
+						ID:        subID,
+						Operation: mir.OpAlloc,
+						Type:      pt,
+						Position:  inst.Position,
+						Block:     blk,
+					}
+					fn.Values = append(fn.Values, &mir.Value{
+						ID:       subID,
+						Kind:     mir.ValInstr,
+						Name:     val.Name,
+						Type:     pt,
+						Pos:      val.Pos,
+						Function: fn,
+						Def:      subInst,
+					})
+					newInsts = append(newInsts, subInst)
+					subAllocs[idx] = subID
+				}
+				// Rewrite every OpFieldAddr / OpIndexAddr user to the new sub-alloc
+				// and mark the old projection instruction for removal.
+				for u, idx := range userIdx {
+					replaceValueUsesIR(fn, u.ID, subAllocs[idx])
+					if uv := fn.Value(u.ID); uv != nil {
+						uv.Kind, uv.Const, uv.Def, uv.Users = mir.ValConst, nil, nil, nil
+					}
+					deadUsers[u] = true
+				}
+				val.Kind, val.Const, val.Def, val.Users = mir.ValConst, nil, nil, nil
+				blkChanged = true
+				changed++
+			}
+			if blkChanged {
+				blk.Instructions = newInsts
+			}
+		}
+		if len(deadUsers) > 0 {
+			for _, b2 := range fn.Blocks {
+				kept := b2.Instructions[:0]
+				for _, i2 := range b2.Instructions {
+					if !deadUsers[i2] {
+						kept = append(kept, i2)
+					}
+				}
+				b2.Instructions = kept
+			}
+		}
+		if changed == 0 {
+			break
+		}
+		mir.RebuildValueUsers(fn)
+		total += changed
+	}
+	return total
 }
 
 type sroaLeaf struct {
 	typ types.Type
 }
 
+const maxSROALeaves = 32
+
+// decomposeAggregateFields turns value-level field/index projections off a
+// typed zero constant or a local aggregate load into zero constants or
+// per-field loads at the original load site, exposing the underlying local
+// allocation to SROA.
+func decomposeAggregateFields(fn *mir.Func) int {
+	total := 0
+	for range 4 {
+		changed := 0
+		removed := make(map[*mir.Inst]bool)
+		insertAfter := make(map[*mir.Inst][]*mir.Inst)
+		candidateLoads := make(map[*mir.Inst]bool)
+		emit := func(at *mir.Inst, op mir.Op, typ types.Type, args ...mir.ValueID) *mir.Inst {
+			in := &mir.Inst{ID: mir.ValueID(len(fn.Values)), Operation: op, Type: typ, Args: args, Block: at.Block, Position: at.Position}
+			fn.Values = append(fn.Values, &mir.Value{ID: in.ID, Kind: mir.ValInstr, Type: typ, Function: fn, Def: in, Pos: at.Position})
+			insertAfter[at] = append(insertAfter[at], in)
+			return in
+		}
+		for _, block := range fn.Blocks {
+			for _, inst := range block.Instructions {
+				if inst == nil || inst.ID == mir.NoValue || inst.Type == nil {
+					continue
+				}
+				switch inst.Operation {
+				case mir.OpField:
+					if len(inst.Args) != 1 {
+						continue
+					}
+					base := fn.Value(inst.Args[0])
+					if base == nil || base.Type == nil {
+						continue
+					}
+					if base.IsConst() && base.Const == nil {
+						cID := fn.NewConst(sroaZeroConst(inst.Type), inst.Type)
+						replaceValueUsesIR(fn, inst.ID, cID)
+						removed[inst] = true
+						changed++
+					} else if base.Def != nil && base.Def.Operation == mir.OpUnOp && base.Def.Token == token.MUL &&
+						len(base.Def.Args) == 1 && valueTracesToLocalPointerIR(fn, base.Def.Args[0], make(map[mir.ValueID]bool)) {
+						fa := emit(base.Def, mir.OpFieldAddr, types.NewPointer(inst.Type), base.Def.Args[0])
+						fa.FieldIdx = inst.FieldIdx
+						ld := emit(base.Def, mir.OpUnOp, inst.Type, fa.ID)
+						ld.Token = token.MUL
+						replaceValueUsesIR(fn, inst.ID, ld.ID)
+						removed[inst] = true
+						candidateLoads[base.Def] = true
+						changed++
+					}
+				case mir.OpIndex:
+					if len(inst.Args) != 2 {
+						continue
+					}
+					base := fn.Value(inst.Args[0])
+					if base == nil || base.Type == nil {
+						continue
+					}
+					if _, isArr := types.Unalias(base.Type).Underlying().(*types.Array); !isArr {
+						continue
+					}
+					if base.IsConst() && base.Const == nil {
+						cID := fn.NewConst(sroaZeroConst(inst.Type), inst.Type)
+						replaceValueUsesIR(fn, inst.ID, cID)
+						removed[inst] = true
+						changed++
+					} else if idxVal := fn.Value(inst.Args[1]); idxVal != nil && idxVal.IsConst() &&
+						base.Def != nil && base.Def.Operation == mir.OpUnOp && base.Def.Token == token.MUL &&
+						len(base.Def.Args) == 1 && valueTracesToLocalPointerIR(fn, base.Def.Args[0], make(map[mir.ValueID]bool)) {
+						ia := emit(base.Def, mir.OpIndexAddr, types.NewPointer(inst.Type), base.Def.Args[0], inst.Args[1])
+						ld := emit(base.Def, mir.OpUnOp, inst.Type, ia.ID)
+						ld.Token = token.MUL
+						replaceValueUsesIR(fn, inst.ID, ld.ID)
+						removed[inst] = true
+						candidateLoads[base.Def] = true
+						changed++
+					}
+				}
+			}
+		}
+		if changed == 0 {
+			break
+		}
+		for _, block := range fn.Blocks {
+			var out []*mir.Inst
+			for _, in := range block.Instructions {
+				if removed[in] {
+					if in.ID != mir.NoValue {
+						if v := fn.Value(in.ID); v != nil {
+							v.Kind, v.Const, v.Def, v.Users = mir.ValConst, nil, nil, nil
+						}
+					}
+					continue
+				}
+				out = append(out, in)
+				if extra := insertAfter[in]; len(extra) > 0 {
+					out = append(out, extra...)
+				}
+			}
+			block.Instructions = out
+		}
+		mir.RebuildValueUsers(fn)
+		var deadLoads map[*mir.Inst]bool
+		for ld := range candidateLoads {
+			if v := fn.Value(ld.ID); v != nil && len(v.Users) == 0 {
+				if deadLoads == nil {
+					deadLoads = make(map[*mir.Inst]bool)
+				}
+				deadLoads[ld] = true
+			}
+		}
+		if len(deadLoads) > 0 {
+			eraseRemovedInsts(fn, deadLoads)
+			mir.RebuildValueUsers(fn)
+		}
+		total += changed
+	}
+	return total
+}
+
+// decomposeAggregateCopies snapshots each leaf at the original local load,
+// before scalarizing its destination store(s). Zero-sized fields vanish.
+func decomposeAggregateCopies(fn *mir.Func) int {
+	sizes := types.SizesFor("gc", "amd64")
+	replacements := make(map[*mir.Inst][]*mir.Inst)
+	insertAfter := make(map[*mir.Inst][]*mir.Inst)
+	candidateLoads := make(map[*mir.Inst]bool)
+	changed := 0
+	for _, block := range fn.Blocks {
+		for _, store := range block.Instructions {
+			if store.Operation != mir.OpStore || len(store.Args) != 2 {
+				continue
+			}
+			value := fn.Value(store.Args[1])
+			if value == nil || value.Type == nil || !valueTracesToLocalPointerIR(fn, store.Args[0], make(map[mir.ValueID]bool)) {
+				continue
+			}
+			switch types.Unalias(value.Type).Underlying().(type) {
+			case *types.Struct, *types.Array:
+			default:
+				continue
+			}
+			var leaves []sroaLeaf
+			if sizes.Sizeof(value.Type) > isa.MaxStackBytes || !flattenAggregateLeaves(value.Type, sizes, &leaves) || len(leaves) == 0 {
+				continue
+			}
+			var load *mir.Inst
+			var source mir.ValueID
+			if value.IsConst() && value.Const == nil {
+				// A typed aggregate zero is represented without a Go constant.Value.
+				// Keep single-element stack-append literals (append(stack, T{}))
+				// intact for mapplan.extractSingleAppendElementIR.
+				if dstVal := fn.Value(store.Args[0]); dstVal != nil && dstVal.Def != nil && dstVal.Def.Operation == mir.OpIndexAddr && len(dstVal.Def.Args) >= 1 {
+					if arrVal := fn.Value(dstVal.Def.Args[0]); arrVal != nil && arrVal.Def != nil && arrVal.Def.Operation == mir.OpAlloc {
+						if ptr, ok := types.Unalias(arrVal.Type).Underlying().(*types.Pointer); ok {
+							if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok && arr.Len() == 1 {
+								continue
+							}
+						}
+					}
+				}
+			} else if value.Def != nil && value.Def.Operation == mir.OpUnOp && value.Def.Token == token.MUL && len(value.Def.Args) == 1 && valueTracesToLocalPointerIR(fn, value.Def.Args[0], make(map[mir.ValueID]bool)) {
+				load, source = value.Def, value.Def.Args[0]
+			} else {
+				continue
+			}
+			// Preserve whole-element stores into a local aggregate that feeds
+			// a nonblocking ring-buffer send so backend planRingSend can forward
+			// its initializer directly into the reserved ring slot.
+			feedsRingSend := false
+			if dstVal := fn.Value(store.Args[0]); dstVal != nil && dstVal.Def != nil &&
+				(dstVal.Def.Operation == mir.OpIndexAddr || dstVal.Def.Operation == mir.OpFieldAddr) && len(dstVal.Def.Args) >= 1 {
+				if baseVal := fn.Value(dstVal.Def.Args[0]); baseVal != nil && baseVal.Def != nil && baseVal.Def.Operation == mir.OpAlloc {
+					for _, bu := range baseVal.Users {
+						if bu != nil && bu.Operation == mir.OpUnOp && bu.Token == token.MUL && bu.ID != mir.NoValue {
+							if lv := fn.Value(bu.ID); lv != nil {
+								for _, lu := range lv.Users {
+									if lu != nil && lu.Operation == mir.OpSelect {
+										feedsRingSend = true
+										break
+									}
+								}
+							}
+						}
+						if feedsRingSend {
+							break
+						}
+					}
+				}
+			}
+			if feedsRingSend {
+				continue
+			}
+			var reads, writes []*mir.Inst
+			emit := func(dst *[]*mir.Inst, at *mir.Inst, op mir.Op, typ types.Type, args ...mir.ValueID) *mir.Inst {
+				in := &mir.Inst{ID: mir.ValueID(len(fn.Values)), Operation: op, Type: typ, Args: args, Block: at.Block, Position: at.Position}
+				fn.Values = append(fn.Values, &mir.Value{ID: in.ID, Kind: mir.ValInstr, Type: typ, Function: fn, Def: in, Pos: at.Position})
+				*dst = append(*dst, in)
+				return in
+			}
+			var split func(types.Type, mir.ValueID, mir.ValueID)
+			split = func(typ types.Type, src, dst mir.ValueID) {
+				if sizes.Sizeof(typ) == 0 {
+					return
+				}
+				child := func(op mir.Op, field int, elem types.Type) {
+					if sizes.Sizeof(elem) == 0 {
+						return
+					}
+					address := func(list *[]*mir.Inst, at *mir.Inst, base mir.ValueID) mir.ValueID {
+						args := []mir.ValueID{base}
+						if op == mir.OpIndexAddr {
+							args = append(args, fn.NewConst(constant.MakeInt64(int64(field)), types.Typ[types.Int]))
+						}
+						in := emit(list, at, op, types.NewPointer(elem), args...)
+						in.FieldIdx = field
+						return in.ID
+					}
+					var next mir.ValueID
+					if src != mir.NoValue {
+						next = address(&reads, load, src)
+					}
+					split(elem, next, address(&writes, store, dst))
+				}
+				switch typ := types.Unalias(typ).Underlying().(type) {
+				case *types.Struct:
+					for i := range typ.NumFields() {
+						child(mir.OpFieldAddr, i, typ.Field(i).Type())
+					}
+					return
+				case *types.Array:
+					for i := range int(typ.Len()) {
+						child(mir.OpIndexAddr, i, typ.Elem())
+					}
+					return
+				}
+				var id mir.ValueID
+				if src != mir.NoValue {
+					in := emit(&reads, load, mir.OpUnOp, typ, src)
+					in.Token, id = token.MUL, in.ID
+				} else {
+					id = fn.NewConst(sroaZeroConst(typ), typ)
+				}
+				writes = append(writes, &mir.Inst{Operation: mir.OpStore, Args: []mir.ValueID{dst, id}, Block: store.Block, Position: store.Position})
+			}
+			split(value.Type, source, store.Args[0])
+			replacements[store] = writes
+			if load != nil {
+				insertAfter[load] = append(insertAfter[load], reads...)
+				candidateLoads[load] = true
+			}
+			changed++
+		}
+	}
+	for _, block := range fn.Blocks {
+		var instructions []*mir.Inst
+		for _, in := range block.Instructions {
+			if replacement, ok := replacements[in]; ok {
+				instructions = append(instructions, replacement...)
+			} else {
+				instructions = append(instructions, in)
+			}
+			if extra := insertAfter[in]; len(extra) > 0 {
+				instructions = append(instructions, extra...)
+			}
+		}
+		block.Instructions = instructions
+	}
+	if changed > 0 {
+		mir.RebuildValueUsers(fn)
+		var deadLoads map[*mir.Inst]bool
+		for ld := range candidateLoads {
+			if v := fn.Value(ld.ID); v != nil && len(v.Users) == 0 {
+				if deadLoads == nil {
+					deadLoads = make(map[*mir.Inst]bool)
+				}
+				deadLoads[ld] = true
+			}
+		}
+		if len(deadLoads) > 0 {
+			eraseRemovedInsts(fn, deadLoads)
+		}
+	}
+	return changed
+}
+
+// decomposeAggregatePhiStoresIR splits `store localDst, structPhi` where every
+// incoming edge of structPhi is a local struct load or aggregate zero into
+// per-leaf scalar/interface phis and per-leaf stores. This exposes concrete
+// per-branch interface values (e.g. slog.TimeValue's timeLocation/timeTime
+// return phi) to closed-world interface folding and SROA.
+func decomposeAggregatePhiStoresIR(fn *mir.Func) int {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return 0
+	}
+	sizes := types.SizesFor("gc", "amd64")
+	type edgeSrc struct {
+		pred *mir.Block
+		ptr  mir.ValueID // mir.NoValue for zero const
+		pos  token.Pos
+	}
+	type leafPath struct {
+		path []int
+		typ  types.Type
+	}
+	var collectLeafPaths func(t types.Type, prefix []int, out *[]leafPath) bool
+	collectLeafPaths = func(t types.Type, prefix []int, out *[]leafPath) bool {
+		if t == nil || len(*out) > maxSROALeaves {
+			return false
+		}
+		if sizes.Sizeof(t) == 0 {
+			return true
+		}
+		if isScalar(t) || isStringType(t) || isNilableIRType(t) {
+			p := append([]int(nil), prefix...)
+			*out = append(*out, leafPath{path: p, typ: t})
+			return len(*out) <= maxSROALeaves
+		}
+		switch u := types.Unalias(t).Underlying().(type) {
+		case *types.Struct:
+			for i := range u.NumFields() {
+				ft := u.Field(i).Type()
+				if sizes.Sizeof(ft) < 0 || !collectLeafPaths(ft, append(prefix, i), out) {
+					return false
+				}
+			}
+			return len(*out) > 0 && len(*out) <= maxSROALeaves
+		case *types.Array:
+			if u.Len() <= 0 || u.Len() > 8 || sizes.Sizeof(u.Elem()) <= 0 {
+				return false
+			}
+			for i := range int(u.Len()) {
+				if !collectLeafPaths(u.Elem(), append(prefix, i), out) {
+					return false
+				}
+			}
+			return len(*out) <= maxSROALeaves
+		default:
+			return false
+		}
+	}
+	changed := 0
+	for _, block := range fn.Blocks {
+		if block == nil {
+			continue
+		}
+		for idx := 0; idx < len(block.Instructions); idx++ {
+			store := block.Instructions[idx]
+			if store == nil || store.Operation != mir.OpStore || len(store.Args) != 2 {
+				continue
+			}
+			phiVal := fn.Value(store.Args[1])
+			if phiVal == nil || phiVal.Type == nil || phiVal.Def == nil || phiVal.Def.Operation != mir.OpPhi {
+				continue
+			}
+			phiInst := phiVal.Def
+			if len(phiInst.PhiEdges) == 0 || phiInst.Block == nil || !valueTracesToLocalPointerIR(fn, store.Args[0], make(map[mir.ValueID]bool)) {
+				continue
+			}
+			if _, isStruct := types.Unalias(phiVal.Type).Underlying().(*types.Struct); !isStruct {
+				continue
+			}
+			var leaves []leafPath
+			if sizes.Sizeof(phiVal.Type) > isa.MaxStackBytes || !collectLeafPaths(phiVal.Type, nil, &leaves) || len(leaves) == 0 {
+				continue
+			}
+			edges := make([]edgeSrc, 0, len(phiInst.PhiEdges))
+			allOK := true
+			for _, edge := range phiInst.PhiEdges {
+				if edge.Pred == nil || len(edge.Pred.Instructions) == 0 {
+					allOK = false
+					break
+				}
+				ev := fn.Value(edge.Value)
+				if ev == nil {
+					allOK = false
+					break
+				}
+				if ev.IsConst() && ev.Const == nil {
+					edges = append(edges, edgeSrc{pred: edge.Pred, ptr: mir.NoValue, pos: phiInst.Position})
+					continue
+				}
+				if ev.Def != nil && ev.Def.Operation == mir.OpUnOp && ev.Def.Token == token.MUL &&
+					len(ev.Def.Args) == 1 && ev.Def.Block == edge.Pred &&
+					valueTracesToLocalPointerIR(fn, ev.Def.Args[0], make(map[mir.ValueID]bool)) {
+					edges = append(edges, edgeSrc{pred: edge.Pred, ptr: ev.Def.Args[0], pos: ev.Def.Position})
+					continue
+				}
+				allOK = false
+				break
+			}
+			if !allOK {
+				continue
+			}
+			emitIn := func(blk *mir.Block, pos token.Pos, op mir.Op, typ types.Type, args ...mir.ValueID) *mir.Inst {
+				in := &mir.Inst{ID: mir.ValueID(len(fn.Values)), Operation: op, Type: typ, Args: args, Block: blk, Position: pos}
+				fn.Values = append(fn.Values, &mir.Value{ID: in.ID, Kind: mir.ValInstr, Type: typ, Function: fn, Def: in, Pos: pos})
+				return in
+			}
+			buildPathAddr := func(list *[]*mir.Inst, blk *mir.Block, pos token.Pos, base mir.ValueID, baseType types.Type, path []int) (mir.ValueID, types.Type) {
+				curID := base
+				curType := baseType
+				for _, fIdx := range path {
+					switch u := types.Unalias(curType).Underlying().(type) {
+					case *types.Struct:
+						elem := u.Field(fIdx).Type()
+						in := emitIn(blk, pos, mir.OpFieldAddr, types.NewPointer(elem), curID)
+						in.FieldIdx = fIdx
+						*list = append(*list, in)
+						curID = in.ID
+						curType = elem
+					case *types.Array:
+						elem := u.Elem()
+						idxC := fn.NewConst(constant.MakeInt64(int64(fIdx)), types.Typ[types.Int])
+						in := emitIn(blk, pos, mir.OpIndexAddr, types.NewPointer(elem), curID, idxC)
+						*list = append(*list, in)
+						curID = in.ID
+						curType = elem
+					}
+				}
+				return curID, curType
+			}
+			var newPhis []*mir.Inst
+			var newStores []*mir.Inst
+			predInserts := make(map[*mir.Block][]*mir.Inst, len(edges))
+			for _, leaf := range leaves {
+				if sizes.Sizeof(leaf.typ) == 0 {
+					continue
+				}
+				phiEdges := make([]mir.PhiEdge, 0, len(edges))
+				phiArgs := make([]mir.ValueID, 0, len(edges))
+				for _, es := range edges {
+					var valID mir.ValueID
+					if es.ptr == mir.NoValue {
+						valID = fn.NewConst(sroaZeroConst(leaf.typ), leaf.typ)
+					} else {
+						ins := predInserts[es.pred]
+						addrID, leafT := buildPathAddr(&ins, es.pred, es.pos, es.ptr, phiVal.Type, leaf.path)
+						ld := emitIn(es.pred, es.pos, mir.OpUnOp, leafT, addrID)
+						ld.Token = token.MUL
+						ins = append(ins, ld)
+						predInserts[es.pred] = ins
+						valID = ld.ID
+					}
+					phiEdges = append(phiEdges, mir.PhiEdge{Pred: es.pred, Value: valID})
+					phiArgs = append(phiArgs, valID)
+				}
+				leafPhi := emitIn(phiInst.Block, phiInst.Position, mir.OpPhi, leaf.typ, phiArgs...)
+				leafPhi.PhiEdges = phiEdges
+				newPhis = append(newPhis, leafPhi)
+				dstAddr, _ := buildPathAddr(&newStores, store.Block, store.Position, store.Args[0], phiVal.Type, leaf.path)
+				newStores = append(newStores, &mir.Inst{
+					Operation: mir.OpStore,
+					Args:      []mir.ValueID{dstAddr, leafPhi.ID},
+					Block:     store.Block,
+					Position:  store.Position,
+				})
+			}
+			for pred, ins := range predInserts {
+				if len(ins) == 0 || len(pred.Instructions) == 0 {
+					continue
+				}
+				term := pred.Instructions[len(pred.Instructions)-1]
+				pred.Instructions = append(pred.Instructions[:len(pred.Instructions)-1], append(ins, term)...)
+			}
+			if len(newPhis) > 0 {
+				pIdx := slices.Index(phiInst.Block.Instructions, phiInst)
+				if pIdx >= 0 {
+					after := append([]*mir.Inst(nil), phiInst.Block.Instructions[pIdx+1:]...)
+					phiInst.Block.Instructions = append(append(phiInst.Block.Instructions[:pIdx+1], newPhis...), after...)
+					if phiInst.Block == block && pIdx < idx {
+						idx += len(newPhis)
+					}
+				}
+			}
+			tail := append([]*mir.Inst(nil), block.Instructions[idx+1:]...)
+			block.Instructions = append(append(block.Instructions[:idx], newStores...), tail...)
+			idx += len(newStores) - 1
+			changed++
+		}
+	}
+	if changed > 0 {
+		mir.RebuildValueUsers(fn)
+		dead := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst != nil && inst.Operation == mir.OpPhi && inst.ID != mir.NoValue {
+					if v := fn.Value(inst.ID); v != nil && len(v.Users) == 0 {
+						dead[inst] = true
+					}
+				}
+			}
+		}
+		if len(dead) > 0 {
+			eraseRemovedInsts(fn, dead)
+		}
+	}
+	return changed
+}
+
 func flattenAggregateLeaves(typ types.Type, sizes types.Sizes, out *[]sroaLeaf) bool {
-	if typ == nil || len(*out) > 8 {
+	if typ == nil || len(*out) > maxSROALeaves {
 		return false
 	}
-	if isScalar(typ) {
+	if sizes.Sizeof(typ) == 0 {
+		return true
+	}
+	if isScalar(typ) || isStringType(typ) || isNilableIRType(typ) {
 		*out = append(*out, sroaLeaf{typ: typ})
-		return len(*out) <= 8
+		return len(*out) <= maxSROALeaves
 	}
 	switch u := types.Unalias(typ).Underlying().(type) {
 	case *types.Struct:
 		for i := range u.NumFields() {
 			ft := u.Field(i).Type()
-			if sizes.Sizeof(ft) <= 0 || !flattenAggregateLeaves(ft, sizes, out) {
+			if sizes.Sizeof(ft) < 0 || !flattenAggregateLeaves(ft, sizes, out) {
 				return false
 			}
 		}
-		return len(*out) > 0 && len(*out) <= 8
+		return len(*out) > 0 && len(*out) <= maxSROALeaves
 	case *types.Array:
 		if u.Len() <= 0 || u.Len() > 8 || sizes.Sizeof(u.Elem()) <= 0 {
 			return false
@@ -518,13 +1216,25 @@ func flattenAggregateLeaves(typ types.Type, sizes types.Sizes, out *[]sroaLeaf) 
 				return false
 			}
 		}
-		return len(*out) <= 8
+		return len(*out) <= maxSROALeaves
 	default:
 		return false
 	}
 }
 
 func sroaZeroConst(typ types.Type) constant.Value {
+	if isStringType(typ) {
+		return constant.MakeString("")
+	}
+	if isNilableIRType(typ) {
+		return nil
+	}
+	if typ != nil {
+		switch types.Unalias(typ).Underlying().(type) {
+		case *types.Struct, *types.Array:
+			return nil
+		}
+	}
 	if isBool(typ) {
 		return constant.MakeBool(false)
 	}
@@ -532,6 +1242,199 @@ func sroaZeroConst(typ types.Type) constant.Value {
 		return constant.MakeFloat64(0)
 	}
 	return constant.MakeInt64(0)
+}
+
+// eraseWriteOnlyAllocsIR removes dead unused address/boxing instructions and
+// local OpAlloc objects that are only ever written to (never loaded or escaped).
+func eraseWriteOnlyAllocsIR(fn *mir.Func) int {
+	total := 0
+	for range 6 {
+		removed := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.ID == mir.NoValue {
+					continue
+				}
+				v := fn.Value(inst.ID)
+				if v == nil || len(v.Users) != 0 {
+					continue
+				}
+				switch inst.Operation {
+				case mir.OpMakeInterface:
+					isChanBox := false
+					if len(inst.Args) == 1 {
+						if src := fn.Value(inst.Args[0]); src != nil && src.Type != nil {
+							_, isChanBox = types.Unalias(src.Type).Underlying().(*types.Chan)
+						}
+					}
+					if !isChanBox {
+						removed[inst] = true
+					}
+				case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpChangeType:
+					removed[inst] = true
+				case mir.OpSlice:
+					if len(inst.Args) >= 3 && (len(inst.Args) < 4 || inst.Args[3] == mir.NoValue) {
+						loOK := inst.Args[1] == mir.NoValue
+						hiOK := inst.Args[2] == mir.NoValue
+						if !loOK || !hiOK {
+							if baseLen, ok := staticConstSeqLenIR(fn, inst.Args[0]); ok {
+								lo := int64(0)
+								if !loOK {
+									if c, cok := mir.ConstantInt64(fn, inst.Args[1]); cok && c >= 0 && c <= baseLen {
+										lo = c
+										loOK = true
+									}
+								}
+								if !hiOK {
+									if c, cok := mir.ConstantInt64(fn, inst.Args[2]); cok && c >= lo && c <= baseLen {
+										hiOK = true
+									}
+								}
+							}
+						}
+						if loOK && hiOK {
+							removed[inst] = true
+						}
+					}
+				case mir.OpUnOp:
+					if inst.Token == token.MUL && len(inst.Args) == 1 {
+						if base := fn.Value(inst.Args[0]); base != nil && base.Def != nil && base.Def.Operation == mir.OpAlloc {
+							removed[inst] = true
+						}
+					}
+				}
+			}
+		}
+		for _, blk := range fn.Blocks {
+			for _, alloc := range blk.Instructions {
+				if alloc == nil || alloc.Operation != mir.OpAlloc || alloc.ID == mir.NoValue || removed[alloc] {
+					continue
+				}
+				chain := []*mir.Inst{alloc}
+				queue := []mir.ValueID{alloc.ID}
+				seen := map[mir.ValueID]bool{alloc.ID: true}
+				writeOnly := true
+				for len(queue) > 0 && writeOnly {
+					cur := queue[0]
+					queue = queue[1:]
+					cv := fn.Value(cur)
+					if cv == nil {
+						writeOnly = false
+						break
+					}
+					for _, u := range cv.Users {
+						if u == nil || removed[u] {
+							continue
+						}
+						switch u.Operation {
+						case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpChangeType:
+							if u.ID != mir.NoValue && !seen[u.ID] {
+								seen[u.ID] = true
+								chain = append(chain, u)
+								queue = append(queue, u.ID)
+							}
+						case mir.OpStore:
+							if len(u.Args) == 2 && u.Args[0] == cur && u.Args[1] != cur {
+								chain = append(chain, u)
+							} else {
+								writeOnly = false
+							}
+						default:
+							writeOnly = false
+						}
+						if !writeOnly {
+							break
+						}
+					}
+				}
+				if writeOnly {
+					for _, in := range chain {
+						removed[in] = true
+					}
+					continue
+				}
+				// Even if some fields/elements of alloc are loaded, any nested
+				// direct field/constant-index path that is only ever stored to
+				// (and whose address never escapes) can have its dead stores erased.
+				allocVal := fn.Value(alloc.ID)
+				if allocVal == nil {
+					continue
+				}
+				allDirect := true
+				readPaths := make(map[string]bool)
+				pathStores := make(map[string][]*mir.Inst)
+				var walkDirect func(id mir.ValueID, path string)
+				walkDirect = func(id mir.ValueID, path string) {
+					v := fn.Value(id)
+					if v == nil {
+						allDirect = false
+						return
+					}
+					for _, u := range v.Users {
+						if u == nil || removed[u] {
+							continue
+						}
+						switch u.Operation {
+						case mir.OpFieldAddr:
+							if len(u.Args) == 1 && u.Args[0] == id && u.ID != mir.NoValue {
+								walkDirect(u.ID, fmt.Sprintf("%s.f%d", path, u.FieldIdx))
+								if !allDirect {
+									return
+								}
+								continue
+							}
+						case mir.OpIndexAddr:
+							if len(u.Args) == 2 && u.Args[0] == id && u.ID != mir.NoValue {
+								if c, ok := mir.ConstantInt64(fn, u.Args[1]); ok {
+									walkDirect(u.ID, fmt.Sprintf("%s.i%d", path, c))
+									if !allDirect {
+										return
+									}
+									continue
+								}
+							}
+						case mir.OpStore:
+							if len(u.Args) == 2 && u.Args[0] == id && u.Args[1] != id {
+								pathStores[path] = append(pathStores[path], u)
+								continue
+							}
+						case mir.OpUnOp:
+							if u.Token == token.MUL && len(u.Args) == 1 && u.Args[0] == id {
+								readPaths[path] = true
+								continue
+							}
+						}
+						allDirect = false
+						return
+					}
+				}
+				walkDirect(alloc.ID, "")
+				if allDirect && len(pathStores) > 0 {
+					for p, stores := range pathStores {
+						overlapsRead := false
+						for rp := range readPaths {
+							if rp == p || rp == "" || p == "" ||
+								strings.HasPrefix(rp, p+".") || strings.HasPrefix(p, rp+".") {
+								overlapsRead = true
+								break
+							}
+						}
+						if !overlapsRead {
+							for _, st := range stores {
+								removed[st] = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(removed) == 0 {
+			break
+		}
+		eraseRemovedInsts(fn, removed)
+		total += len(removed)
+	}
+	return total
 }
 
 func eraseRemovedInsts(fn *mir.Func, removed map[*mir.Inst]bool) {
@@ -579,7 +1482,7 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 	var cands []candidate
 	for _, blk := range fn.Blocks {
 		for _, inst := range blk.Instructions {
-			if inst.Operation != mir.OpAlloc || inst.Heap || inst.ID == mir.NoValue {
+			if inst.Operation != mir.OpAlloc || inst.ID == mir.NoValue {
 				continue
 			}
 			if analysis != nil && analysis.OmittedRangeInstrs[inst] {
@@ -593,18 +1496,18 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 			if !ok {
 				continue
 			}
-			if !isScalar(ptr.Elem()) {
+			if !isScalar(ptr.Elem()) && !isStringType(ptr.Elem()) && !isNilableIRType(ptr.Elem()) {
 				switch types.Unalias(ptr.Elem()).Underlying().(type) {
 				case *types.Struct, *types.Array:
 				default:
 					continue
 				}
-				if sz := sizes.Sizeof(ptr.Elem()); sz <= 0 || sz > 64 {
+				if sz := sizes.Sizeof(ptr.Elem()); sz <= 0 || sz > isa.MaxStackBytes {
 					continue
 				}
 			}
 			var leaves []sroaLeaf
-			if !flattenAggregateLeaves(ptr.Elem(), sizes, &leaves) || len(leaves) == 0 || len(leaves) > 8 {
+			if !flattenAggregateLeaves(ptr.Elem(), sizes, &leaves) || len(leaves) == 0 || len(leaves) > maxSROALeaves {
 				continue
 			}
 			cand := candidate{
@@ -648,6 +1551,26 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 						}
 					}
 					switch u.Operation {
+					case mir.OpChangeType:
+						if len(u.Args) != 1 || u.Args[0] != cur.id || u.ID == mir.NoValue {
+							eligible = false
+							break
+						}
+						uv := fn.Value(u.ID)
+						if uv == nil || uv.Type == nil {
+							eligible = false
+							break
+						}
+						p, ok := types.Unalias(uv.Type).Underlying().(*types.Pointer)
+						if !ok || !types.Identical(types.Unalias(p.Elem()).Underlying(), types.Unalias(cur.ar.typ).Underlying()) {
+							eligible = false
+							break
+						}
+						cand.addrInsts[u] = true
+						queue = append(queue, struct {
+							id mir.ValueID
+							ar addrRange
+						}{id: u.ID, ar: addrRange{lo: cur.ar.lo, cnt: cur.ar.cnt, typ: p.Elem()}})
 					case mir.OpFieldAddr:
 						if len(u.Args) != 1 || u.Args[0] != cur.id || u.ID == mir.NoValue {
 							eligible = false
@@ -699,7 +1622,7 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 							break
 						}
 						sv := fn.Value(u.Args[1])
-						if sv == nil || sv.Type == nil || !types.Identical(types.Unalias(sv.Type), types.Unalias(leaves[cur.ar.lo].typ)) {
+						if sv == nil || sv.Type == nil || !mir.SameType(types.Unalias(sv.Type).Underlying(), types.Unalias(leaves[cur.ar.lo].typ).Underlying()) {
 							eligible = false
 							break
 						}
@@ -711,7 +1634,7 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 							break
 						}
 						uv := fn.Value(u.ID)
-						if uv == nil || uv.Type == nil || !types.Identical(types.Unalias(uv.Type), types.Unalias(leaves[cur.ar.lo].typ)) {
+						if uv == nil || uv.Type == nil || !mir.SameType(types.Unalias(uv.Type).Underlying(), types.Unalias(leaves[cur.ar.lo].typ).Underlying()) {
 							eligible = false
 							break
 						}
@@ -740,16 +1663,46 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 				continue
 			}
 			zeroID := fn.NewConst(sroaZeroConst(leaf.typ), leaf.typ)
+			coerceStore := func(inst *mir.Inst, valID mir.ValueID, targetType types.Type) mir.ValueID {
+				v := fn.Value(valID)
+				if v == nil || v.Type == nil || types.Identical(types.Unalias(v.Type), types.Unalias(targetType)) {
+					removed[inst] = true
+					return valID
+				}
+				if v.Def != nil && v.Def.Operation == mir.OpChangeType && len(v.Def.Args) == 1 {
+					if src := fn.Value(v.Def.Args[0]); src != nil && src.Type != nil && types.Identical(types.Unalias(src.Type), types.Unalias(targetType)) {
+						removed[inst] = true
+						return src.ID
+					}
+				}
+				id := mir.ValueID(len(fn.Values))
+				inst.ID = id
+				inst.Operation = mir.OpChangeType
+				inst.Token = 0
+				inst.Type = targetType
+				inst.Args = []mir.ValueID{valID}
+				fn.Values = append(fn.Values, &mir.Value{ID: id, Kind: mir.ValInstr, Type: targetType, Function: fn, Def: inst, Pos: inst.Position})
+				return id
+			}
+			coerceLoad := func(inst *mir.Inst, valID mir.ValueID) {
+				v := fn.Value(valID)
+				if v == nil || v.Type == nil || inst.Type == nil || types.Identical(types.Unalias(v.Type), types.Unalias(inst.Type)) {
+					mir.ReplaceValueUses(fn, inst.ID, valID)
+					removed[inst] = true
+					return
+				}
+				inst.Operation = mir.OpChangeType
+				inst.Token = 0
+				inst.Args = []mir.ValueID{valID}
+			}
 			if dt == nil {
 				cur := zeroID
 				for _, inst := range fn.Blocks[0].Instructions {
 					if cand.leafStores[k][inst] {
-						cur = inst.Args[1]
-						removed[inst] = true
+						cur = coerceStore(inst, inst.Args[1], leaf.typ)
 						changed++
 					} else if cand.leafLoads[k][inst] {
-						mir.ReplaceValueUses(fn, inst.ID, cur)
-						removed[inst] = true
+						coerceLoad(inst, cur)
 						changed++
 					}
 				}
@@ -807,12 +1760,10 @@ func decomposeUser(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 				}
 				for _, inst := range blk.Instructions {
 					if cand.leafStores[k][inst] {
-						valStack = append(valStack, inst.Args[1])
-						removed[inst] = true
+						valStack = append(valStack, coerceStore(inst, inst.Args[1], leaf.typ))
 						changed++
 					} else if cand.leafLoads[k][inst] {
-						mir.ReplaceValueUses(fn, inst.ID, valStack[len(valStack)-1])
-						removed[inst] = true
+						coerceLoad(inst, valStack[len(valStack)-1])
 						changed++
 					}
 				}
@@ -860,15 +1811,46 @@ func decomposeBuiltin(fn *mir.Func) int {
 			}
 			var repl mir.ValueID
 			switch inst.Operation {
+			case mir.OpChangeType:
+				if len(inst.Args) == 1 && inst.Type != nil {
+					if src := fn.Value(inst.Args[0]); src != nil && src.IsConst() && src.Const != nil && isScalar(inst.Type) {
+						repl = fn.NewConst(src.Const, inst.Type)
+						replaceValueUsesIR(fn, inst.ID, repl)
+						removed[inst] = true
+						changed++
+					}
+				}
+				continue
 			case mir.OpCall:
-				if inst.Call == nil || len(inst.Call.Args) != 1 {
+				if inst.Call == nil {
 					continue
 				}
 				bi := inst.Call.Builtin
+				if bi == "append" && len(inst.Call.Args) == 2 {
+					arg1 := fn.Value(inst.Call.Args[1])
+					if arg1 != nil && arg1.IsConst() && arg1.Const != nil && arg1.Const.Kind() == constant.String && constant.StringVal(arg1.Const) == "" {
+						if base := fn.Value(inst.Call.Args[0]); base != nil && base.Type != nil && inst.Type != nil &&
+							types.Identical(types.Unalias(base.Type), types.Unalias(inst.Type)) {
+							repl = base.ID
+						}
+					}
+					if repl != mir.NoValue {
+						replaceValueUsesIR(fn, inst.ID, repl)
+						removed[inst] = true
+						changed++
+					}
+					continue
+				}
+				if len(inst.Call.Args) != 1 {
+					continue
+				}
 				if bi != "len" && bi != "cap" {
 					continue
 				}
 				arg := fn.Value(inst.Call.Args[0])
+				for arg != nil && arg.Def != nil && arg.Def.Operation == mir.OpChangeType && len(arg.Def.Args) == 1 {
+					arg = fn.Value(arg.Def.Args[0])
+				}
 				if arg == nil {
 					continue
 				}
@@ -938,6 +1920,20 @@ func decomposeBuiltin(fn *mir.Func) int {
 						if base := fn.Value(inst.Args[0]); base != nil && base.Type != nil && inst.Type != nil &&
 							types.Identical(types.Unalias(base.Type), types.Unalias(inst.Type)) {
 							repl = base.ID
+						}
+					} else if len(inst.Args) >= 3 && inst.Type != nil {
+						if base := fn.Value(inst.Args[0]); base != nil && base.IsNil() && isSliceType(base.Type) {
+							isZeroOrNone := func(id mir.ValueID) bool {
+								if id == mir.NoValue {
+									return true
+								}
+								c, ok := constantInt64IR(fn, id)
+								return ok && c == 0
+							}
+							maxOK := len(inst.Args) < 4 || isZeroOrNone(inst.Args[3])
+							if isZeroOrNone(inst.Args[1]) && isZeroOrNone(inst.Args[2]) && maxOK {
+								repl = base.ID
+							}
 						}
 					}
 				}
@@ -1206,6 +2202,8 @@ func refineGVNIR(fn *mir.Func, dt *domTree, analysis *RefineAnalysis) int {
 			for _, inst := range blk.Instructions {
 				if !removed[inst] {
 					kept = append(kept, inst)
+				} else if v := fn.Value(inst.ID); v != nil {
+					v.Kind, v.Const, v.Def, v.Users = mir.ValConst, nil, nil, nil
 				}
 			}
 			blk.Instructions = kept
@@ -1331,7 +2329,50 @@ func refineAlgebraicAndPhiIR(fn *mir.Func, analysis *RefineAnalysis) int {
 				}
 			}
 			val := fn.Value(inst.ID)
-			if val == nil || !isScalar(val.Type) {
+			if val == nil {
+				continue
+			}
+			if inst.Operation == mir.OpIndexAddr && len(inst.Args) >= 2 {
+				if base := fn.Value(inst.Args[0]); base != nil && base.Def != nil && base.Def.Operation == mir.OpSlice && len(base.Def.Args) >= 1 {
+					loZero := len(base.Def.Args) < 2 || base.Def.Args[1] == mir.NoValue
+					if !loZero {
+						if c, ok := mir.ConstantInt64(fn, base.Def.Args[1]); ok && c == 0 {
+							loZero = true
+						}
+					}
+					if loZero {
+						if arrBase := fn.Value(base.Def.Args[0]); arrBase != nil && arrBase.Type != nil {
+							if ptr, ok := types.Unalias(arrBase.Type).Underlying().(*types.Pointer); ok {
+								if _, isArr := types.Unalias(ptr.Elem()).Underlying().(*types.Array); isArr {
+									inst.Args[0] = arrBase.ID
+									changed++
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+			if inst.Operation == mir.OpChangeType && len(inst.Args) == 1 {
+				if src := fn.Value(inst.Args[0]); src != nil {
+					if src.IsConst() && src.Const == nil && isNilableIRType(val.Type) {
+						cid := fn.NewConst(nil, val.Type)
+						replaceValueUsesIR(fn, inst.ID, cid)
+						removed[inst] = true
+						changed++
+						continue
+					}
+					if src.Def != nil && src.Def.Operation == mir.OpChangeType && len(src.Def.Args) == 1 {
+						if orig := fn.Value(src.Def.Args[0]); orig != nil && orig.Type != nil && val.Type != nil && mir.SameType(types.Unalias(orig.Type), types.Unalias(val.Type)) {
+							replaceValueUsesIR(fn, inst.ID, orig.ID)
+							removed[inst] = true
+							changed++
+							continue
+						}
+					}
+				}
+			}
+			if !isScalar(val.Type) && inst.Operation != mir.OpPhi {
 				continue
 			}
 			switch inst.Operation {
@@ -1357,18 +2398,157 @@ func refineAlgebraicAndPhiIR(fn *mir.Func, analysis *RefineAnalysis) int {
 					}
 				}
 				if trivial && unique != mir.NoValue {
-					if uv := fn.Value(unique); uv != nil && types.Identical(types.Unalias(uv.Type), types.Unalias(val.Type)) {
+					if uv := fn.Value(unique); uv != nil && mir.SameType(types.Unalias(uv.Type), types.Unalias(val.Type)) {
 						replaceValueUsesIR(fn, inst.ID, unique)
 						removed[inst] = true
 						changed++
 					}
 				}
+			case mir.OpCall:
+				if inst.Call != nil && inst.Call.Builtin == "len" && len(inst.Call.Args) == 1 && isInteger(val.Type) {
+					if n, ok := staticConstSeqLenIR(fn, inst.Call.Args[0]); ok {
+						cid := fn.NewConst(constant.MakeInt64(n), val.Type)
+						replaceValueUsesIR(fn, inst.ID, cid)
+						removed[inst] = true
+						changed++
+					}
+				}
 			case mir.OpBinOp:
-				if len(inst.Args) != 2 || !isInteger(val.Type) {
+				if len(inst.Args) != 2 {
 					continue
 				}
 				lhs, rhs := fn.Value(inst.Args[0]), fn.Value(inst.Args[1])
 				if lhs == nil || rhs == nil {
+					continue
+				}
+				if lhs.IsConst() && rhs.IsConst() && lhs.Const == nil && rhs.Const == nil && isBool(val.Type) {
+					var res bool
+					var ok bool
+					switch inst.Token {
+					case token.EQL:
+						res, ok = true, true
+					case token.NEQ:
+						res, ok = false, true
+					}
+					if ok {
+						cid := fn.NewConst(constant.MakeBool(res), val.Type)
+						replaceValueUsesIR(fn, inst.ID, cid)
+						removed[inst] = true
+						changed++
+						continue
+					}
+				}
+				if lhs.IsConst() && rhs.IsConst() && lhs.Const != nil && rhs.Const != nil &&
+					lhs.Const.Kind() == constant.String && rhs.Const.Kind() == constant.String && isBool(val.Type) {
+					ls, rs := constant.StringVal(lhs.Const), constant.StringVal(rhs.Const)
+					var res bool
+					var ok bool
+					switch inst.Token {
+					case token.EQL:
+						res, ok = ls == rs, true
+					case token.NEQ:
+						res, ok = ls != rs, true
+					case token.LSS:
+						res, ok = ls < rs, true
+					case token.LEQ:
+						res, ok = ls <= rs, true
+					case token.GTR:
+						res, ok = ls > rs, true
+					case token.GEQ:
+						res, ok = ls >= rs, true
+					}
+					if ok {
+						cid := fn.NewConst(constant.MakeBool(res), val.Type)
+						replaceValueUsesIR(fn, inst.ID, cid)
+						removed[inst] = true
+						changed++
+						continue
+					}
+				}
+				if lhs.IsConst() && rhs.IsConst() && lhs.Const != nil && rhs.Const != nil &&
+					lhs.Const.Kind() == constant.Bool && rhs.Const.Kind() == constant.Bool && isBool(val.Type) {
+					lb, rb := constant.BoolVal(lhs.Const), constant.BoolVal(rhs.Const)
+					var res bool
+					var ok bool
+					switch inst.Token {
+					case token.EQL:
+						res, ok = lb == rb, true
+					case token.NEQ:
+						res, ok = lb != rb, true
+					}
+					if ok {
+						cid := fn.NewConst(constant.MakeBool(res), val.Type)
+						replaceValueUsesIR(fn, inst.ID, cid)
+						removed[inst] = true
+						changed++
+						continue
+					}
+				}
+				if lhs.IsConst() && rhs.IsConst() && lhs.Const != nil && rhs.Const != nil &&
+					lhs.Const.Kind() == constant.Int && rhs.Const.Kind() == constant.Int {
+					if lv, okL := constant.Int64Val(lhs.Const); okL {
+						if rv, okR := constant.Int64Val(rhs.Const); okR {
+							if isInteger(val.Type) {
+								var res int64
+								var ok bool
+								switch inst.Token {
+								case token.ADD:
+									res, ok = lv+rv, true
+								case token.SUB:
+									res, ok = lv-rv, true
+								case token.MUL:
+									res, ok = lv*rv, true
+								case token.AND:
+									res, ok = lv&rv, true
+								case token.OR:
+									res, ok = lv|rv, true
+								case token.XOR:
+									res, ok = lv^rv, true
+								case token.SHL:
+									if rv >= 0 && rv < 64 {
+										res, ok = lv<<uint(rv), true
+									}
+								case token.SHR:
+									if rv >= 0 && rv < 64 {
+										res, ok = lv>>uint(rv), true
+									}
+								}
+								if ok {
+									cid := fn.NewConst(constant.MakeInt64(res), val.Type)
+									replaceValueUsesIR(fn, inst.ID, cid)
+									removed[inst] = true
+									changed++
+									continue
+								}
+							} else if isBool(val.Type) {
+								var res bool
+								var ok bool
+								switch inst.Token {
+								case token.EQL:
+									res, ok = lv == rv, true
+								case token.NEQ:
+									res, ok = lv != rv, true
+								case token.LSS:
+									res, ok = lv < rv, true
+								case token.LEQ:
+									res, ok = lv <= rv, true
+								case token.GTR:
+									res, ok = lv > rv, true
+								case token.GEQ:
+									res, ok = lv >= rv, true
+								}
+								if ok {
+									cid := fn.NewConst(constant.MakeBool(res), val.Type)
+									replaceValueUsesIR(fn, inst.ID, cid)
+									removed[inst] = true
+									changed++
+									continue
+								}
+							}
+						}
+					}
+				}
+				if !isInteger(val.Type) {
 					continue
 				}
 				if rep := simplifyScalarBinOpIR(inst.Token, lhs, rhs, val.Type); rep != mir.NoValue {
@@ -1383,6 +2563,8 @@ func refineAlgebraicAndPhiIR(fn *mir.Func, analysis *RefineAnalysis) int {
 			for _, inst := range block.Instructions {
 				if !removed[inst] {
 					kept = append(kept, inst)
+				} else if v := fn.Value(inst.ID); v != nil {
+					v.Kind, v.Const, v.Def, v.Users = mir.ValConst, nil, nil, nil
 				}
 			}
 			block.Instructions = kept
@@ -1438,11 +2620,13 @@ func refineDeadPureIR(fn *mir.Func, analysis *RefineAnalysis) int {
 					switch inst.Operation {
 					case mir.OpBinOp:
 						if inst.Token != token.QUO && inst.Token != token.REM {
+							v.Kind, v.Const, v.Def, v.Users = mir.ValConst, nil, nil, nil
 							changed++
 							continue
 						}
 					case mir.OpUnOp:
 						if inst.Token != token.MUL && inst.Token != token.ARROW {
+							v.Kind, v.Const, v.Def, v.Users = mir.ValConst, nil, nil, nil
 							changed++
 							continue
 						}
@@ -1570,11 +2754,213 @@ func isKernelProjectionFieldAddrIR(fn *mir.Func, id mir.ValueID) bool {
 	return false
 }
 
-func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, callSiteCount int, recursive bool, sizes types.Sizes, hooks InlineHooks) bool {
-	if caller == nil || callee == nil || caller == callee || recursive {
+func isSlogAttrConstructorCallIR(call *mir.CallCommon) bool {
+	if call == nil {
 		return false
 	}
+	if IsSlogAttrConstructorIR(call.ExternalFunction()) {
+		return true
+	}
+	if call.StaticCallee != nil && call.StaticCallee.PkgPath == "log/slog" {
+		switch call.StaticCallee.Name {
+		case "String", "Int", "Int64", "Uint64", "Float64", "Bool", "Time", "Duration", "Any", "Group", "GroupAttrs",
+			"StringValue", "IntValue", "Int64Value", "Uint64Value", "Float64Value", "BoolValue", "TimeValue", "DurationValue", "AnyValue", "GroupValue":
+			return true
+		}
+	}
+	return false
+}
+
+func callFeedsExactSlogIR(fn *mir.Func, call *mir.Inst) bool {
+	if fn == nil || call == nil || call.ID == mir.NoValue {
+		return false
+	}
+	seen := make(map[mir.ValueID]bool)
+	var walk func(id mir.ValueID, depth int) bool
+	walk = func(id mir.ValueID, depth int) bool {
+		if id == mir.NoValue || depth > 8 || seen[id] {
+			return false
+		}
+		seen[id] = true
+		v := fn.Value(id)
+		if v == nil {
+			return false
+		}
+		for _, u := range v.Users {
+			switch u.Operation {
+			case mir.OpCall:
+				if u.Call != nil {
+					if _, ok := ResolveSlogOperationIR(u.Call.ExternalFunction()); ok {
+						return true
+					}
+					if IsSlogAttrConstructorIR(u.Call.ExternalFunction()) && u.ID != mir.NoValue {
+						if walk(u.ID, depth+1) {
+							return true
+						}
+					}
+				}
+			case mir.OpMakeInterface, mir.OpSlice, mir.OpChangeType:
+				if u.ID != mir.NoValue && walk(u.ID, depth+1) {
+					return true
+				}
+			case mir.OpStore:
+				if len(u.Args) == 2 && u.Args[1] == id {
+					dst := fn.Value(u.Args[0])
+					if dst != nil && dst.Def != nil && dst.Def.Operation == mir.OpIndexAddr && len(dst.Def.Args) >= 1 {
+						if walk(dst.Def.Args[0], depth+1) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	return walk(call.ID, 0)
+}
+
+func isRecoverOnlyDeferClosureIR(fn *mir.Func) bool {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return false
+	}
+	b0 := fn.Blocks[0]
+	if b0 == nil || len(b0.Instructions) == 0 {
+		return false
+	}
+	var recID mir.ValueID
+	term := b0.Instructions[len(b0.Instructions)-1]
+	if term.Operation != mir.OpIf || len(term.Args) != 1 || len(term.Targets) != 2 {
+		return false
+	}
+	for _, inst := range b0.Instructions[:len(b0.Instructions)-1] {
+		switch inst.Operation {
+		case mir.OpCall:
+			if inst.Call != nil && inst.Call.Builtin == "recover" && inst.ID != mir.NoValue {
+				recID = inst.ID
+				continue
+			}
+			return false
+		case mir.OpBinOp, mir.OpChangeType, mir.OpPhi:
+		default:
+			return false
+		}
+	}
+	if recID == mir.NoValue {
+		return false
+	}
+	cond := fn.Value(term.Args[0])
+	if cond == nil || cond.Def == nil || cond.Def.Operation != mir.OpBinOp || len(cond.Def.Args) != 2 {
+		return false
+	}
+	if cond.Def.Token != token.NEQ && cond.Def.Token != token.EQL {
+		return false
+	}
+	a0, a1 := fn.Value(cond.Def.Args[0]), fn.Value(cond.Def.Args[1])
+	isRecVsNil := (cond.Def.Args[0] == recID && a1 != nil && a1.IsNil()) ||
+		(cond.Def.Args[1] == recID && a0 != nil && a0.IsNil())
+	if !isRecVsNil {
+		return false
+	}
+	nilTarget := term.Targets[1] // for r != nil, false branch is r == nil
+	if cond.Def.Token == token.EQL {
+		nilTarget = term.Targets[0] // for r == nil, true branch is r == nil
+	}
+	// Verify nilTarget reaches an empty OpReturn with zero side effects.
+	cur := nilTarget
+	for steps := 0; cur != nil && steps < 8; steps++ {
+		for _, inst := range cur.Instructions {
+			switch inst.Operation {
+			case mir.OpReturn:
+				return len(inst.Args) == 0
+			case mir.OpJump:
+				if len(inst.Targets) != 1 {
+					return false
+				}
+				cur = inst.Targets[0]
+			case mir.OpPhi:
+			default:
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func isRecoverOnlyDeferCalleeIR(callee *mir.Func) bool {
+	if callee == nil || len(callee.Blocks) == 0 {
+		return false
+	}
+	foundDefer := false
+	for _, blk := range callee.Blocks {
+		if blk == nil || blk == callee.Recover {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil || inst.Operation != mir.OpDefer || inst.Call == nil {
+				continue
+			}
+			var closureFn *mir.Func
+			if inst.Call.StaticCallee != nil {
+				closureFn = inst.Call.StaticCallee
+			} else if fv := callee.Value(inst.Call.Value); fv != nil {
+				if fv.Kind == mir.ValFunc && fv.Callee != nil {
+					closureFn = fv.Callee
+				} else if fv.Def != nil && fv.Def.Operation == mir.OpMakeClosure && len(fv.Def.Args) >= 1 {
+					if fnVal := callee.Value(fv.Def.Args[0]); fnVal != nil && fnVal.Kind == mir.ValFunc {
+						closureFn = fnVal.Callee
+					}
+				}
+			}
+			if !isRecoverOnlyDeferClosureIR(closureFn) {
+				return false
+			}
+			foundDefer = true
+		}
+	}
+	return foundDefer
+}
+
+func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, callSiteCount int, recursive bool, sizes types.Sizes, hooks InlineHooks) bool {
+	if caller == nil || callee == nil || caller == callee {
+		return false
+	}
+	if recursive {
+		// Allow 1-level peeling of non-root recursive stdlib helpers into
+		// module.Entry so concrete interface/struct arguments can fold and
+		// prune the recursive arm (e.g. handleState.appendAttr on non-group Attrs).
+		isEntryNonRootPeel := module != nil && caller == module.Entry && callee != module.Entry &&
+			callee.PkgPath != module.Entry.PkgPath && calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks)
+		if !isEntryNonRootPeel {
+			return false
+		}
+	}
+	if module != nil && module.Entry != nil && caller != module.Entry && caller.PkgPath != module.Entry.PkgPath {
+		// Avoid bloating unspecialized non-root stdlib helpers with recover
+		// frames or large callees before they inline top-down into module.Entry.
+		hasNonScalarSliceParam := false
+		for _, pID := range callee.Params {
+			if pv := callee.Value(pID); pv != nil && pv.Type != nil {
+				if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok && !isScalar(sl.Elem()) {
+					hasNonScalarSliceParam = true
+					break
+				}
+			}
+		}
+		if caller.Recover != nil || isRecoverOnlyDeferCalleeIR(caller) || (!hasNonScalarSliceParam && functionIRInsnCount(callee) > 64 && functionIRInsnCount(caller) > 64) {
+			return false
+		}
+	}
 	if call != nil && call.Call != nil {
+		if isSlogAttrConstructorCallIR(call.Call) && callFeedsExactSlogIR(caller, call) {
+			return false
+		}
+		if callee.Signature != nil && callee.Signature.Recv() != nil && len(call.Call.Args) >= 1 {
+			if _, isPtrRecv := types.Unalias(callee.Signature.Recv().Type()).Underlying().(*types.Pointer); isPtrRecv {
+				if recvVal := caller.Value(call.Call.Args[0]); recvVal != nil && recvVal.IsNil() {
+					return false
+				}
+			}
+		}
 		for _, argID := range call.Call.Args {
 			if isKernelProjectionFieldAddrIR(caller, argID) {
 				return false
@@ -1592,7 +2978,14 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 		isMicroInlineCalleeIR(module, caller, callee, call) {
 		return true
 	}
-	if functionIRInsnCount(caller) > maxInlineCallerOps {
+	maxCallerOps := maxInlineCallerOps
+	if module != nil && caller == module.Entry {
+		maxCallerOps = maxInlineCallerOps * 2
+		if insns <= maxMicroInlineCalleeOps {
+			maxCallerOps = maxInlineCallerOps * 4
+		}
+	}
+	if functionIRInsnCount(caller) > maxCallerOps {
 		return false
 	}
 	// Tiny zero-alloc, call-free, phi-free leaf helpers (for example
@@ -1605,7 +2998,8 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 		if insns > maxMandatoryNonABIInlineOps {
 			return false
 		}
-		if calleeReturnsFuncIR(callee) || module == nil || module.Entry == nil || callee.PkgPath != module.Entry.PkgPath {
+		if calleeReturnsFuncIR(callee) || module == nil || module.Entry == nil || callee.PkgPath != module.Entry.PkgPath ||
+			(callee.Signature != nil && callee.Signature.Results().Len() == 1 && isStructContainingInterfaceIR(callee.Signature.Results().At(0).Type())) {
 			return true
 		}
 	}
@@ -1615,7 +3009,9 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 		}
 		// Non-root callees that cannot cross the BPF subprogram ABI must be
 		// inlined; post-inline scratchpad promotion moves large allocs off stack.
-		if module == nil || module.Entry == nil || callee.PkgPath != module.Entry.PkgPath {
+		// Zero-stack root callees (such as local packet/buffer writers) also
+		// add no stack pressure and must inline so local structs can SROA.
+		if module == nil || module.Entry == nil || callee.PkgPath != module.Entry.PkgPath || calleeHasLocalStructReceiverIR(module, caller, callee, call) {
 			return true
 		}
 	} else if insns > 24 && !(callSiteCount == 1 && insns <= 48) && !(isByteSliceLeafCalleeIR(callee) && insns <= 64) {
@@ -1645,7 +3041,7 @@ func isMicroInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *m
 	if hasNoInlineDirectiveIR(callee) || len(callee.BoundedRecursionIR) != 0 {
 		return false
 	}
-	if callee.Synthetic != "" && len(callee.TypeArgs) == 0 {
+	if callee.Synthetic != "" && len(callee.TypeArgs) == 0 && (len(callee.Blocks) != 1 || functionIRInsnCount(callee) > 4) {
 		return false
 	}
 	if functionIRInsnCount(callee) > maxMicroInlineCalleeOps {
@@ -1708,7 +3104,11 @@ func isPureLeafMicroCalleeIR(module *mir.Module, caller, callee *mir.Func, call 
 	if caller == nil || callee == nil || caller.PkgPath == callee.PkgPath || !isStdlibPackagePath(callee.PkgPath) {
 		return false
 	}
-	if callee.Signature == nil || callee.Signature.Results().Len() != 1 || !mir.IsBool(callee.Signature.Results().At(0).Type()) {
+	if callee.Signature == nil || callee.Signature.Results().Len() != 1 {
+		return false
+	}
+	resType := callee.Signature.Results().At(0).Type()
+	if !mir.IsBool(resType) && (!isScalar(resType) || functionIRInsnCount(callee) > 6) {
 		return false
 	}
 	if !isMicroInlineCalleeIR(module, caller, callee, call) {
@@ -1726,7 +3126,7 @@ func isPureLeafMicroCalleeIR(module *mir.Module, caller, callee *mir.Func, call 
 				continue
 			}
 			switch inst.Operation {
-			case mir.OpCall, mir.OpLookup, mir.OpMapUpdate, mir.OpSelect, mir.OpSend, mir.OpStore, mir.OpPhi:
+			case mir.OpCall, mir.OpLookup, mir.OpMapUpdate, mir.OpSelect, mir.OpSend, mir.OpStore:
 				return false
 			}
 		}
@@ -1795,6 +3195,38 @@ func calleeHasSliceStructPointerParamIR(callee *mir.Func) bool {
 // calleeNeedsMandatoryNonABIInlineIR identifies callees whose signature cannot
 // cross the BPF subprogram ABI (func returns, non-root pointer-to-slice-struct
 // receivers, slice returns, multi-word struct returns, or MakeClosure adapters).
+func isStructContainingInterfaceIR(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	seen := make(map[types.Type]bool)
+	var walk func(t types.Type, inStruct bool) bool
+	walk = func(t types.Type, inStruct bool) bool {
+		if t == nil {
+			return false
+		}
+		t = types.Unalias(t)
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		switch u := t.Underlying().(type) {
+		case *types.Interface:
+			return inStruct
+		case *types.Struct:
+			for i := range u.NumFields() {
+				if walk(u.Field(i).Type(), true) {
+					return true
+				}
+			}
+		case *types.Array:
+			return walk(u.Elem(), inStruct)
+		}
+		return false
+	}
+	return walk(typ, false)
+}
+
 func calleeNeedsMandatoryNonABIInlineIR(module *mir.Module, caller, callee *mir.Func, call *mir.Inst, sizes types.Sizes) bool {
 	if caller == nil || callee == nil {
 		return false
@@ -1804,6 +3236,14 @@ func calleeNeedsMandatoryNonABIInlineIR(module *mir.Module, caller, callee *mir.
 	}
 	nonRoot := module != nil && module.Entry != nil && callee.PkgPath != module.Entry.PkgPath
 	if !nonRoot {
+		if callee.Signature != nil {
+			res := callee.Signature.Results()
+			for i := range res.Len() {
+				if isStructContainingInterfaceIR(res.At(i).Type()) {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	if calleeHasSliceStructPointerParamIR(callee) {
@@ -1816,7 +3256,7 @@ func calleeNeedsMandatoryNonABIInlineIR(module *mir.Module, caller, callee *mir.
 		res := callee.Signature.Results()
 		for i := range res.Len() {
 			rt := res.At(i).Type()
-			if _, ok := types.Unalias(rt).Underlying().(*types.Slice); ok {
+			if _, ok := types.Unalias(rt).Underlying().(*types.Slice); ok || isStringType(rt) {
 				return true
 			}
 			if isMultiWordStructTypeIR(rt, sizes) {
@@ -1876,7 +3316,9 @@ func isConstructorCalleeIR(module *mir.Module, caller, callee *mir.Func, call *m
 			isStructPtr = true
 		}
 	}
-	if !isNonErrorIface && !isStructPtr {
+	_, isStructVal := rt.Underlying().(*types.Struct)
+	isSmallNonRootStructVal := (nonRoot || isStructContainingInterfaceIR(rt)) && module != nil && caller == module.Entry && isStructVal && functionIRInsnCount(callee) <= 32
+	if !isNonErrorIface && !isStructPtr && !isSmallNonRootStructVal {
 		return false
 	}
 	if isStructPtr && !calleeReturnsLocalBackingIR(callee) {
@@ -2006,10 +3448,16 @@ func calleeHasLocalStructReceiverIR(module *mir.Module, caller, callee *mir.Func
 		return false
 	}
 	if module != nil && module.Entry != nil && callee.PkgPath == module.Entry.PkgPath {
-		// Inline local fixed-buffer writers without changing other root ABI choices.
+		// Inline local fixed-buffer and byte-slice writers without changing other root ABI choices.
 		buffer := false
 		for i := range structure.NumFields() {
-			if array, ok := types.Unalias(structure.Field(i).Type()).Underlying().(*types.Array); ok && isByteType(array.Elem()) {
+			ft := types.Unalias(structure.Field(i).Type()).Underlying()
+			if ptr, ok := ft.(*types.Pointer); ok {
+				ft = types.Unalias(ptr.Elem()).Underlying()
+			}
+			if array, ok := ft.(*types.Array); ok && isByteType(array.Elem()) {
+				buffer = true
+			} else if slice, ok := ft.(*types.Slice); ok && isByteType(slice.Elem()) {
 				buffer = true
 			}
 		}
@@ -2038,13 +3486,37 @@ func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func,
 	if calleeHasLocalStructReceiverIR(module, caller, callee, call) {
 		return true
 	}
+	if nonRoot && isPureStringHelperCalleeIR(caller, callee) {
+		return true
+	}
+	if nonRoot && isConstructorCalleeIR(module, caller, callee, call) {
+		return true
+	}
+	if nonRoot && module != nil && caller == module.Entry && isRecoverOnlyDeferCalleeIR(callee) {
+		return true
+	}
+	if nonRoot && (functionIRInsnCount(callee) <= 32 || (module != nil && caller == module.Entry && functionIRInsnCount(callee) <= 80)) {
+		for _, pID := range callee.Params {
+			if pv := callee.Value(pID); pv != nil && pv.Type != nil {
+				if _, isStruct := types.Unalias(pv.Type).Underlying().(*types.Struct); isStruct {
+					return true
+				}
+			}
+		}
+	}
 	hasSliceParam := false
 	hasNonScalarSliceParam := false
 	for _, pID := range callee.Params {
 		if pv := callee.Value(pID); pv != nil && pv.Type != nil {
-			if sl, ok := types.Unalias(pv.Type).Underlying().(*types.Slice); ok {
+			ft := types.Unalias(pv.Type).Underlying()
+			if sl, ok := ft.(*types.Slice); ok {
 				hasSliceParam = true
 				if !isScalar(sl.Elem()) {
+					hasNonScalarSliceParam = true
+					break
+				}
+			} else if ptr, ok := ft.(*types.Pointer); ok && nonRoot {
+				if _, isSlice := types.Unalias(ptr.Elem()).Underlying().(*types.Slice); isSlice {
 					hasNonScalarSliceParam = true
 					break
 				}
@@ -2215,7 +3687,48 @@ func checkPostInlineCallDepthIR(module *mir.Module, maxDepth int) error {
 		}
 	}
 	memo := make(map[*mir.Func][]edge, len(module.Functions))
+	for _, fn := range module.Functions {
+		if !fn.NoPanicDefer {
+			continue
+		}
+		type step struct {
+			from *mir.Func
+			pos  token.Pos
+		}
+		parent := map[*mir.Func]step{fn: {}}
+		for queue := []*mir.Func{fn}; len(queue) > 0; queue = queue[1:] {
+			current := queue[0]
+			for _, block := range current.Blocks {
+				for _, in := range block.Instructions {
+					if in.Operation == mir.OpPanic {
+						var chain []string
+						for cur := current; cur != nil; cur = parent[cur].from {
+							entry := cur.QualifiedName()
+							if st := parent[cur]; st.from != nil && st.from.Source != nil && st.pos.IsValid() {
+								p := st.from.Source.Fset.Position(st.pos)
+								entry = fmt.Sprintf("%s (%s:%d)", entry, p.Filename, p.Line)
+							}
+							chain = append(chain, entry)
+						}
+						slices.Reverse(chain)
+						var fset *token.FileSet
+						if current.Source != nil {
+							fset = current.Source.Fset
+						}
+						return implementationError(fset, in.Position, "specialized defer cleanup requires a panic-free call graph: "+strings.Join(chain, " -> "))
+					}
+				}
+			}
+			for _, e := range adj[current] {
+				if _, seen := parent[e.callee]; !seen {
+					parent[e.callee] = step{from: current, pos: e.pos}
+					queue = append(queue, e.callee)
+				}
+			}
+		}
+	}
 	visiting := make(map[*mir.Func]bool, len(module.Functions))
+	var cycleErr error
 	var longest func(fn *mir.Func) []edge
 	longest = func(fn *mir.Func) []edge {
 		if p, ok := memo[fn]; ok {
@@ -2227,6 +3740,14 @@ func checkPostInlineCallDepthIR(module *mir.Module, maxDepth int) error {
 		visiting[fn] = true
 		var best []edge
 		for _, e := range adj[fn] {
+			if visiting[e.callee] {
+				var fset *token.FileSet
+				if fn.Source != nil {
+					fset = fn.Source.Fset
+				}
+				cycleErr = implementationError(fset, e.pos, "recursive calls are not supported: "+fn.QualifiedName()+" -> "+e.callee.QualifiedName())
+				return nil
+			}
 			sub := longest(e.callee)
 			if len(sub)+1 > len(best) {
 				cand := make([]edge, 0, len(sub)+1)
@@ -2240,6 +3761,9 @@ func checkPostInlineCallDepthIR(module *mir.Module, maxDepth int) error {
 		return best
 	}
 	path := longest(module.Entry)
+	if cycleErr != nil {
+		return cycleErr
+	}
 	if len(path)+1 <= maxDepth {
 		return nil
 	}
@@ -2298,6 +3822,9 @@ func devirtualizeKnownInterfaceCallsIR(module *mir.Module) {
 						continue
 					}
 					argVal := caller.Value(inst.Call.Args[i])
+					for argVal != nil && argVal.Def != nil && (argVal.Def.Operation == mir.OpChangeType || argVal.Def.Operation == mir.OpChangeInterface) && len(argVal.Def.Args) == 1 {
+						argVal = caller.Value(argVal.Def.Args[0])
+					}
 					var concreteType types.Type
 					if argVal != nil && argVal.Def != nil && argVal.Def.Operation == mir.OpMakeInterface && len(argVal.Def.Args) == 1 {
 						if cv := caller.Value(argVal.Def.Args[0]); cv != nil && cv.Type != nil {
@@ -2308,7 +3835,7 @@ func devirtualizeKnownInterfaceCallsIR(module *mir.Module) {
 						paramConflict[pv] = true
 						continue
 					}
-					if prev, ok := paramConcrete[pv]; ok && !types.Identical(types.Unalias(prev), types.Unalias(concreteType)) {
+					if prev, ok := paramConcrete[pv]; ok && !mir.SameType(types.Unalias(prev), types.Unalias(concreteType)) {
 						paramConflict[pv] = true
 					} else {
 						paramConcrete[pv] = concreteType
@@ -2336,19 +3863,105 @@ func devirtualizeKnownInterfaceCallsIR(module *mir.Module) {
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil || !inst.Call.IsInvoke {
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil {
 					continue
 				}
-				if len(inst.Call.StaticTargets) != 1 || inst.Call.StaticTargets[0] == nil {
+				// Devirtualize indirect calls through a known static function value
+				// (possibly wrapped in OpChangeType for hydrated stdlib signatures,
+				// e.g. slog.HandlerOptions.ReplaceAttr).
+				if !inst.Call.IsInvoke && inst.Call.StaticCallee == nil && inst.Call.Value != mir.NoValue {
+					fv := fn.Value(inst.Call.Value)
+					for fv != nil && fv.Def != nil && fv.Def.Operation == mir.OpChangeType && len(fv.Def.Args) == 1 {
+						fv = fn.Value(fv.Def.Args[0])
+					}
+					if fv != nil && fv.Kind == mir.ValFunc && fv.Callee != nil && len(fv.Callee.Params) == len(inst.Call.Args) {
+						target := fv.Callee
+						inst.Call.Value = mir.NoValue
+						inst.Call.StaticCallee = target
+						inst.Call.StaticTargets = []*mir.Func{target}
+						inst.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+						inst.Call.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
+						inst.Args = append([]mir.ValueID(nil), inst.Call.Args...)
+						mir.RemoveCallEdgesForSites(module, fn, map[*mir.Inst]bool{inst: true})
+						edge := &mir.CallEdge{
+							Caller:     fn,
+							Callee:     target,
+							CallSite:   inst,
+							Kind:       mir.CallDirect,
+							Arguments:  append([]mir.ValueID(nil), inst.Call.Args...),
+							TargetName: qualifiedFunctionIR(target),
+							Position:   inst.Position,
+						}
+						fn.Calls = append(fn.Calls, edge)
+						module.CallEdges = append(module.CallEdges, edge)
+						changed = true
+						continue
+					}
+				}
+				if !inst.Call.IsInvoke {
 					continue
 				}
 				recv := fn.Value(inst.Call.Value)
+				for recv != nil && recv.Def != nil && (recv.Def.Operation == mir.OpChangeType || recv.Def.Operation == mir.OpChangeInterface) && len(recv.Def.Args) == 1 {
+					recv = fn.Value(recv.Def.Args[0])
+				}
 				if recv == nil || recv.Def == nil || recv.Def.Operation != mir.OpMakeInterface || len(recv.Def.Args) != 1 {
 					continue
 				}
 				concreteID := recv.Def.Args[0]
 				concreteVal := fn.Value(concreteID)
-				if concreteVal == nil || concreteVal.Def == nil || concreteVal.Def.Operation != mir.OpAlloc {
+				if concreteVal == nil || concreteVal.Type == nil {
+					continue
+				}
+				if inst.Call.Method != nil && len(inst.Call.StaticTargets) != 1 {
+					mset := types.NewMethodSet(concreteVal.Type)
+					method := mset.Lookup(inst.Call.Method.Pkg(), inst.Call.Method.Name())
+					if method == nil && inst.Call.Method.Pkg() != nil {
+						// Hydrated stdlib packages have distinct *types.Package pointers
+						// for the same package path; match by PkgPath + Name.
+						wantPath := inst.Call.Method.Pkg().Path()
+						wantName := inst.Call.Method.Name()
+						for i := range mset.Len() {
+							sel := mset.At(i)
+							if sel.Obj().Name() == wantName && sel.Obj().Pkg() != nil && sel.Obj().Pkg().Path() == wantPath {
+								method = sel
+								break
+							}
+						}
+					}
+					if method != nil {
+						for _, candidate := range module.Functions {
+							if candidate.Object == method.Obj() {
+								inst.Call.StaticTargets = []*mir.Func{candidate}
+								break
+							}
+						}
+						if len(inst.Call.StaticTargets) != 1 {
+							// Fallback for hydrated method objects whose *types.Func
+							// pointer differs from the user-loaded method object.
+							mPkgPath := ""
+							if method.Obj().Pkg() != nil {
+								mPkgPath = method.Obj().Pkg().Path()
+							}
+							for _, candidate := range module.Functions {
+								if candidate == nil || candidate.Name != method.Obj().Name() || candidate.PkgPath != mPkgPath || len(candidate.Params) != len(inst.Call.Args)+1 {
+									continue
+								}
+								if rv := candidate.Value(candidate.Params[0]); rv != nil && rv.Type != nil && mir.SameType(rv.Type, concreteVal.Type) {
+									inst.Call.StaticTargets = []*mir.Func{candidate}
+									break
+								}
+							}
+						}
+					}
+					if len(inst.Call.StaticTargets) == 1 {
+						mir.RemoveCallEdgesForSites(module, fn, map[*mir.Inst]bool{inst: true})
+						edge := &mir.CallEdge{Caller: fn, Callee: inst.Call.StaticTargets[0], CallSite: inst, Kind: mir.CallDirect, Arguments: append([]mir.ValueID{concreteID}, inst.Call.Args...), Position: inst.Position}
+						fn.Calls = append(fn.Calls, edge)
+						module.CallEdges = append(module.CallEdges, edge)
+					}
+				}
+				if len(inst.Call.StaticTargets) != 1 || inst.Call.StaticTargets[0] == nil {
 					continue
 				}
 				target := inst.Call.StaticTargets[0]
@@ -2359,6 +3972,8 @@ func devirtualizeKnownInterfaceCallsIR(module *mir.Module) {
 				inst.Call.Method = nil
 				inst.Call.Value = mir.NoValue
 				inst.Call.StaticCallee = target
+				inst.Call.StaticResolution = mir.CallResolution{Kind: mir.CallResolveOrdinaryBody}
+				inst.Call.TargetResolutions = []mir.CallResolution{{Kind: mir.CallResolveOrdinaryBody}}
 				inst.Call.Args = append([]mir.ValueID{concreteID}, inst.Call.Args...)
 				inst.Args = append([]mir.ValueID(nil), inst.Call.Args...)
 				changed = true
@@ -2385,8 +4000,23 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 	}
 	totalInlined := 0
 	inlinesPerCaller := make(map[*mir.Func]int, len(module.Functions))
+	peeledLoops := make(map[*mir.Block]bool)
 
 	for pass := 0; pass < maxInlinePasses; pass++ {
+		if pass > 0 && module.Entry != nil {
+			DecomposeMIR(module.Entry)
+			RefineFunctionIR(module.Entry, nil)
+			ForwardLocalStructFieldsIR(module)
+			FoldClosedWorldInterfaceOpsIR(module)
+			PruneDeadBranchesIR(module, entrySet, nil)
+			if UnrollSmallConstantLoopsIR(module, peeledLoops) > 0 {
+				DecomposeMIR(module.Entry)
+				RefineFunctionIR(module.Entry, nil)
+				ForwardLocalStructFieldsIR(module)
+				FoldClosedWorldInterfaceOpsIR(module)
+				PruneDeadBranchesIR(module, entrySet, nil)
+			}
+		}
 		devirtualizeKnownInterfaceCallsIR(module)
 		if fused := fuseRangeYieldCallsIR(module, entrySet, false); fused > 0 {
 			totalInlined += fused
@@ -2464,7 +4094,11 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 				continue
 			}
 			leafInlines := 0
-			for inlinesPerCaller[caller] < maxInlinesPerCaller && leafInlines < 128 {
+			maxInlines := maxInlinesPerCaller
+			if entrySet[caller] {
+				maxInlines = maxInlinesPerCaller * 2
+			}
+			for inlinesPerCaller[caller] < maxInlines && leafInlines < 128 {
 				callBlk, callIdx, callee := findNextInlinableCallIR(module, caller, funcIdx, entrySet, callSiteCount, recursive, sizes, hooks)
 				if callBlk == nil || callee == nil {
 					break
@@ -2480,6 +4114,20 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 				}
 				passInlined++
 				totalInlined++
+				if !isLeaf && caller == module.Entry && functionIRInsnCount(caller) > 400 {
+					DecomposeMIR(caller)
+					RefineFunctionIR(caller, nil)
+					ForwardLocalStructFieldsIR(module)
+					FoldClosedWorldInterfaceOpsIR(module)
+					PruneDeadBranchesIR(module, entrySet, nil)
+					if UnrollSmallConstantLoopsIR(module, peeledLoops) > 0 {
+						DecomposeMIR(caller)
+						RefineFunctionIR(caller, nil)
+						ForwardLocalStructFieldsIR(module)
+						FoldClosedWorldInterfaceOpsIR(module)
+						PruneDeadBranchesIR(module, entrySet, nil)
+					}
+				}
 			}
 		}
 		if passInlined == 0 {
@@ -2504,9 +4152,9 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 // pruneUnreachableFunctionsIR removes non-entry functions that became
 // unreachable after inlining all of their call sites, keeping module.Functions
 // and module.CallEdges consistent with VerifyModuleIR.
-func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool) {
-	if module == nil || len(module.Functions) <= 1 {
-		return
+func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool) int {
+	if module == nil || len(module.Functions) == 0 {
+		return 0
 	}
 	reachable := make(map[*mir.Func]bool, len(module.Functions))
 	queue := make([]*mir.Func, 0, len(module.Functions))
@@ -2522,16 +4170,36 @@ func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool
 			mark(fn)
 		}
 	}
+	neededMethods := make(map[string]bool)
+	boxedTypes := make(map[types.Type]bool)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
 		for _, edge := range cur.Calls {
 			if edge != nil && edge.Callee != nil {
+				if edge.CallSite != nil && edge.CallSite.Call != nil &&
+					isSlogAttrConstructorCallIR(edge.CallSite.Call) &&
+					callFeedsExactSlogIR(cur, edge.CallSite) {
+					continue
+				}
 				mark(edge.Callee)
 			}
 		}
 		for _, v := range cur.Values {
-			if v != nil && v.Kind == mir.ValFunc && v.Callee != nil && len(v.Users) > 0 {
+			if v == nil || v.Kind != mir.ValFunc || v.Callee == nil || len(v.Users) == 0 {
+				continue
+			}
+			hasLiveUser := false
+			for _, u := range v.Users {
+				if u != nil && u.Operation == mir.OpCall && u.Call != nil &&
+					isSlogAttrConstructorCallIR(u.Call) &&
+					callFeedsExactSlogIR(cur, u) {
+					continue
+				}
+				hasLiveUser = true
+				break
+			}
+			if hasLiveUser {
 				mark(v.Callee)
 			}
 		}
@@ -2540,7 +4208,21 @@ func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool
 				continue
 			}
 			for _, inst := range blk.Instructions {
-				if inst == nil || inst.Call == nil {
+				if inst == nil {
+					continue
+				}
+				if inst.Operation == mir.OpMakeInterface && len(inst.Args) == 1 {
+					if src := cur.Value(inst.Args[0]); src != nil && src.Type != nil {
+						boxedTypes[src.Type] = true
+					}
+				}
+				if inst.Call == nil {
+					continue
+				}
+				if inst.Call.IsInvoke && inst.Call.Method != nil {
+					neededMethods[inst.Call.Method.Name()] = true
+				}
+				if isSlogAttrConstructorCallIR(inst.Call) && callFeedsExactSlogIR(cur, inst) {
 					continue
 				}
 				mark(inst.Call.StaticCallee)
@@ -2549,6 +4231,41 @@ func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool
 				}
 			}
 		}
+		if len(queue) == 0 && len(neededMethods) > 0 && len(boxedTypes) > 0 {
+			for typ := range boxedTypes {
+				ms := types.NewMethodSet(typ)
+				for i := range ms.Len() {
+					sel := ms.At(i)
+					if !neededMethods[sel.Obj().Name()] {
+						continue
+					}
+					mPkgPath := ""
+					if sel.Obj().Pkg() != nil {
+						mPkgPath = sel.Obj().Pkg().Path()
+					}
+					for _, candidate := range module.Functions {
+						if candidate == nil {
+							continue
+						}
+						if candidate.Object == sel.Obj() {
+							mark(candidate)
+							continue
+						}
+						if candidate.Name == sel.Obj().Name() && candidate.PkgPath == mPkgPath && len(candidate.Params) >= 1 {
+							if rv := candidate.Value(candidate.Params[0]); rv != nil && rv.Type != nil && mir.SameType(rv.Type, typ) {
+								mark(candidate)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	inModule := make(map[*mir.Func]bool, len(module.Functions))
+	for _, fn := range module.Functions {
+		if fn != nil {
+			inModule[fn] = true
+		}
 	}
 	keptFuncs := make([]*mir.Func, 0, len(module.Functions))
 	for _, fn := range module.Functions {
@@ -2556,22 +4273,819 @@ func pruneUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool
 			keptFuncs = append(keptFuncs, fn)
 		}
 	}
-	if len(keptFuncs) == len(module.Functions) {
-		return
-	}
+	removed := len(module.Functions) - len(keptFuncs)
 	module.Functions = keptFuncs
+	for _, fn := range keptFuncs {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Call == nil || inst.Call.StaticCallee == nil || reachable[inst.Call.StaticCallee] {
+					continue
+				}
+				ext := mir.ExternalFunctionForCall(inst.Call)
+				inst.Call.StaticExt = ext
+				inst.Call.StaticCallee = nil
+				inst.Call.StaticTargets = nil
+				if v := fn.Value(inst.Call.Value); v != nil && v.Kind == mir.ValFunc && v.Callee != nil && !reachable[v.Callee] {
+					v.ExtFunc = ext
+					v.Callee = nil
+				}
+			}
+		}
+		keptFnCalls := make([]*mir.CallEdge, 0, len(fn.Calls))
+		for _, edge := range fn.Calls {
+			if edge != nil && inModule[edge.Caller] && reachable[edge.Caller] && (edge.Callee == nil || (inModule[edge.Callee] && reachable[edge.Callee])) {
+				keptFnCalls = append(keptFnCalls, edge)
+			}
+		}
+		fn.Calls = keptFnCalls
+	}
 	keptEdges := make([]*mir.CallEdge, 0, len(module.CallEdges))
 	for _, edge := range module.CallEdges {
-		if edge != nil && reachable[edge.Caller] && (edge.Callee == nil || reachable[edge.Callee]) {
+		if edge != nil && inModule[edge.Caller] && reachable[edge.Caller] && (edge.Callee == nil || (inModule[edge.Callee] && reachable[edge.Callee])) {
 			keptEdges = append(keptEdges, edge)
 		}
 	}
+	edgesRemoved := len(module.CallEdges) - len(keptEdges)
 	module.CallEdges = keptEdges
+	if removed == 0 && edgesRemoved == 0 {
+		return 0
+	}
 	for param := range module.FunctionParameterIR {
 		if param == nil || !reachable[param.Function] {
 			delete(module.FunctionParameterIR, param)
 		}
 	}
+	return removed + edgesRemoved
+}
+
+// SweepUnreachableFunctionsIR removes non-entry functions unreachable from
+// entrySet across live calls and live ValFunc references.
+func SweepUnreachableFunctionsIR(module *mir.Module, entrySet map[*mir.Func]bool) int {
+	return pruneUnreachableFunctionsIR(module, entrySet)
+}
+
+// FoldUnsafeRoundTripsIR folds identity round-trips of the form:
+//   - unsafe.String(unsafe.StringData(s), len(s)) -> s
+//   - unsafe.Slice(unsafe.SliceData(sl), len(sl)) -> sl
+//
+// (through any intermediate OpChangeType casts such as named pointer types)
+// and erases now-dead pure unsafe.StringData / unsafe.SliceData calls.
+func FoldUnsafeRoundTripsIR(module *mir.Module) int {
+	if module == nil {
+		return 0
+	}
+	isUnsafeBuiltin := func(inst *mir.Inst, name string) bool {
+		if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil {
+			return false
+		}
+		if inst.Call.StaticExt != nil && inst.Call.StaticExt.PkgPath == "unsafe" && inst.Call.StaticExt.Name == name {
+			return true
+		}
+		return inst.Call.Builtin == name
+	}
+	unwrapChangeType := func(fn *mir.Func, id mir.ValueID) *mir.Value {
+		v := fn.Value(id)
+		for v != nil && v.Def != nil && v.Def.Operation == mir.OpChangeType && len(v.Def.Args) == 1 {
+			v = fn.Value(v.Def.Args[0])
+		}
+		return v
+	}
+	matchesSeqLen := func(fn *mir.Func, lenID, seqID mir.ValueID) bool {
+		v := fn.Value(lenID)
+		for v != nil && v.Def != nil && (v.Def.Operation == mir.OpConvert || v.Def.Operation == mir.OpChangeType) && len(v.Def.Args) == 1 {
+			v = fn.Value(v.Def.Args[0])
+		}
+		if v == nil {
+			return false
+		}
+		if v.Def != nil && v.Def.Operation == mir.OpCall && v.Def.Call != nil && v.Def.Call.Builtin == "len" &&
+			len(v.Def.Call.Args) == 1 && v.Def.Call.Args[0] == seqID {
+			return true
+		}
+		if c, ok := mir.ConstantInt64(fn, v.ID); ok {
+			if n, nok := staticConstSeqLenIR(fn, seqID); nok && c == n {
+				return true
+			}
+		}
+		return false
+	}
+	total := 0
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		removed := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.ID == mir.NoValue {
+					continue
+				}
+				if isUnsafeBuiltin(inst, "String") && len(inst.Call.Args) == 2 {
+					ptrV := unwrapChangeType(fn, inst.Call.Args[0])
+					if ptrV != nil && ptrV.Def != nil && isUnsafeBuiltin(ptrV.Def, "StringData") && len(ptrV.Def.Call.Args) == 1 {
+						seqID := ptrV.Def.Call.Args[0]
+						if matchesSeqLen(fn, inst.Call.Args[1], seqID) {
+							replaceValueUsesIR(fn, inst.ID, seqID)
+							removed[inst] = true
+							total++
+						}
+					}
+				} else if isUnsafeBuiltin(inst, "Slice") && len(inst.Call.Args) == 2 {
+					ptrV := unwrapChangeType(fn, inst.Call.Args[0])
+					if ptrV != nil && ptrV.Def != nil && isUnsafeBuiltin(ptrV.Def, "SliceData") && len(ptrV.Def.Call.Args) == 1 {
+						seqID := ptrV.Def.Call.Args[0]
+						if sv := fn.Value(seqID); sv != nil && sv.Type != nil && inst.Type != nil && mir.SameType(sv.Type, inst.Type) {
+							if matchesSeqLen(fn, inst.Call.Args[1], seqID) {
+								replaceValueUsesIR(fn, inst.ID, seqID)
+								removed[inst] = true
+								total++
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(removed) > 0 {
+			mir.RemoveCallEdgesForSites(module, fn, removed)
+			eraseRemovedInsts(fn, removed)
+			eraseWriteOnlyAllocsIR(fn)
+		}
+		// Erase dead pure unsafe.StringData / unsafe.SliceData calls (0 users).
+		deadData := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.ID == mir.NoValue {
+					continue
+				}
+				if isUnsafeBuiltin(inst, "StringData") || isUnsafeBuiltin(inst, "SliceData") {
+					if v := fn.Value(inst.ID); v != nil && len(v.Users) == 0 {
+						deadData[inst] = true
+						total++
+					}
+				}
+			}
+		}
+		if len(deadData) > 0 {
+			mir.RemoveCallEdgesForSites(module, fn, deadData)
+			eraseRemovedInsts(fn, deadData)
+		}
+	}
+	return total
+}
+
+// ElideLocalSyncMutexIR removes (*sync.Mutex).Lock and (*sync.Mutex).Unlock
+// calls whose receiver traces to an invocation-local non-escaping OpAlloc.
+// Map-backed sync.Mutex fields are left intact for BPF spin-lock validation.
+func ElideLocalSyncMutexIR(module *mir.Module) int {
+	if module == nil {
+		return 0
+	}
+	total := 0
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		removed := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil || len(inst.Call.Args) != 1 {
+					continue
+				}
+				op, isMutex := syncMutexOperationIR(inst.Call)
+				if !isMutex || (op != "Lock" && op != "Unlock") {
+					continue
+				}
+				alloc := localAllocRootIR(fn, inst.Call.Args[0])
+				if alloc == nil {
+					continue
+				}
+				if !PointerDoesNotEscapeIR(module, fn, alloc) && !localMutexAllocOnlyUsedByLockUnlock(fn, alloc) {
+					continue
+				}
+				removed[inst] = true
+				total++
+			}
+		}
+		if len(removed) > 0 {
+			mir.RemoveCallEdgesForSites(module, fn, removed)
+			eraseRemovedInsts(fn, removed)
+			eraseWriteOnlyAllocsIR(fn)
+		}
+	}
+	return total
+}
+
+func localMutexAllocOnlyUsedByLockUnlock(fn *mir.Func, alloc *mir.Inst) bool {
+	if fn == nil || alloc == nil || alloc.ID == mir.NoValue {
+		return false
+	}
+	v := fn.Value(alloc.ID)
+	if v == nil || len(v.Users) == 0 {
+		return false
+	}
+	for _, u := range v.Users {
+		if u == nil || u.Operation != mir.OpCall || u.Call == nil || len(u.Call.Args) != 1 || u.Call.Args[0] != alloc.ID {
+			return false
+		}
+		op, isMutex := syncMutexOperationIR(u.Call)
+		if !isMutex || (op != "Lock" && op != "Unlock") {
+			return false
+		}
+	}
+	return true
+}
+
+func localAllocRootIR(fn *mir.Func, id mir.ValueID) *mir.Inst {
+	cur := id
+	for range 16 {
+		v := fn.Value(cur)
+		if v == nil || v.Def == nil {
+			return nil
+		}
+		switch v.Def.Operation {
+		case mir.OpAlloc:
+			return v.Def
+		case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpChangeType, mir.OpConvert:
+			if len(v.Def.Args) == 0 {
+				return nil
+			}
+			cur = v.Def.Args[0]
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func allocOnlyDirectLoadStoreIR(fn *mir.Func, alloc *mir.Inst) bool {
+	if fn == nil || alloc == nil || alloc.ID == mir.NoValue {
+		return false
+	}
+	v := fn.Value(alloc.ID)
+	if v == nil || len(v.Users) == 0 {
+		return false
+	}
+	for _, u := range v.Users {
+		switch u.Operation {
+		case mir.OpStore:
+			if len(u.Args) != 2 || u.Args[0] != alloc.ID || u.Args[1] == alloc.ID {
+				return false
+			}
+		case mir.OpUnOp:
+			if u.Token != token.MUL || len(u.Args) != 1 || u.Args[0] != alloc.ID {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ForwardLocalStructFieldsIR forwards loads from immutable fields of local
+// struct allocations when a single dominating constructor store (or zero
+// initialization) defines the field and no non-direct pointer anywhere in the
+// module mutates or takes an escaping address of that struct field.
+func ForwardLocalStructFieldsIR(module *mir.Module) int {
+	if module == nil {
+		return 0
+	}
+	type fieldKey struct {
+		typ   types.Type
+		index int
+	}
+	extMutatedField := make(map[fieldKey]bool)
+	extMutatedStruct := make(map[types.Type]bool)
+
+	directAllocPath := func(fn *mir.Func, id mir.ValueID) (*mir.Inst, []fieldKey, bool) {
+		var rev []fieldKey
+		cur := id
+		for {
+			v := fn.Value(cur)
+			if v == nil || v.Def == nil {
+				return nil, nil, false
+			}
+			switch v.Def.Operation {
+			case mir.OpAlloc:
+				slices.Reverse(rev)
+				return v.Def, rev, true
+			case mir.OpFieldAddr:
+				if len(v.Def.Args) != 1 {
+					return nil, nil, false
+				}
+				base := fn.Value(v.Def.Args[0])
+				if base == nil || base.Type == nil {
+					return nil, nil, false
+				}
+				ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
+				if !ok {
+					return nil, nil, false
+				}
+				st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct)
+				if !ok {
+					return nil, nil, false
+				}
+				rev = append(rev, fieldKey{typ: st, index: v.Def.FieldIdx})
+				cur = v.Def.Args[0]
+			case mir.OpIndexAddr:
+				if len(v.Def.Args) != 2 {
+					return nil, nil, false
+				}
+				base := fn.Value(v.Def.Args[0])
+				if base == nil || base.Type == nil {
+					return nil, nil, false
+				}
+				ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
+				if !ok {
+					return nil, nil, false
+				}
+				arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array)
+				if !ok || arr.Len() > 16 {
+					return nil, nil, false
+				}
+				c, ok := mir.ConstantInt64(fn, v.Def.Args[1])
+				if !ok || c < 0 || c >= arr.Len() {
+					return nil, nil, false
+				}
+				rev = append(rev, fieldKey{typ: arr, index: int(c)})
+				cur = v.Def.Args[0]
+			default:
+				return nil, nil, false
+			}
+		}
+	}
+
+	allocHasNonDirectStore := func(fn *mir.Func, alloc *mir.Inst) bool {
+		if fn == nil || alloc == nil || alloc.ID == mir.NoValue {
+			return true
+		}
+		seen := map[mir.ValueID]bool{alloc.ID: true}
+		work := []mir.ValueID{alloc.ID}
+		for len(work) > 0 {
+			cur := work[len(work)-1]
+			work = work[:len(work)-1]
+			v := fn.Value(cur)
+			if v == nil {
+				continue
+			}
+			for _, u := range v.Users {
+				switch u.Operation {
+				case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpSlice, mir.OpChangeType:
+					if u.ID != mir.NoValue && !seen[u.ID] {
+						seen[u.ID] = true
+						work = append(work, u.ID)
+					}
+				case mir.OpUnOp:
+					if u.Token != token.MUL {
+						return true
+					}
+				case mir.OpStore:
+					if len(u.Args) != 2 || u.Args[1] == cur {
+						return true
+					}
+					if _, _, direct := directAllocPath(fn, u.Args[0]); !direct {
+						return true
+					}
+				case mir.OpCall:
+					if u.Call == nil || (u.Call.Builtin != "len" && u.Call.Builtin != "cap") {
+						return true
+					}
+				default:
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// Pass 1: mark struct types/fields that may be mutated through any
+	// non-direct pointer or whose address escapes.
+	for _, fn := range module.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			for _, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				switch inst.Operation {
+				case mir.OpStore:
+					if len(inst.Args) != 2 {
+						continue
+					}
+					if _, _, direct := directAllocPath(fn, inst.Args[0]); direct {
+						continue
+					}
+					if addr := fn.Value(inst.Args[0]); addr != nil && addr.Type != nil {
+						if ptr, ok := types.Unalias(addr.Type).Underlying().(*types.Pointer); ok {
+							switch u := types.Unalias(ptr.Elem()).Underlying().(type) {
+							case *types.Struct:
+								extMutatedStruct[u] = true
+							case *types.Array:
+								extMutatedStruct[u] = true
+							}
+						}
+						if addr.Def != nil && addr.Def.Operation == mir.OpFieldAddr && len(addr.Def.Args) == 1 {
+							if base := fn.Value(addr.Def.Args[0]); base != nil && base.Type != nil {
+								if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
+									if st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct); ok {
+										extMutatedField[fieldKey{typ: st, index: addr.Def.FieldIdx}] = true
+									}
+								}
+							}
+						}
+						if addr.Def != nil && addr.Def.Operation == mir.OpIndexAddr && len(addr.Def.Args) >= 1 {
+							if base := fn.Value(addr.Def.Args[0]); base != nil && base.Type != nil {
+								if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
+									if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+										extMutatedStruct[arr] = true
+									}
+								}
+							}
+						}
+					}
+				case mir.OpFieldAddr:
+					if len(inst.Args) != 1 || inst.ID == mir.NoValue {
+						continue
+					}
+					v := fn.Value(inst.ID)
+					if v == nil {
+						continue
+					}
+					base := fn.Value(inst.Args[0])
+					if base == nil || base.Type == nil {
+						continue
+					}
+					ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer)
+					if !ok {
+						continue
+					}
+					st, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Struct)
+					if !ok {
+						continue
+					}
+					fk := fieldKey{typ: st, index: inst.FieldIdx}
+					for _, u := range v.Users {
+						if u == nil {
+							continue
+						}
+						switch u.Operation {
+						case mir.OpUnOp:
+							if u.Token == token.MUL {
+								continue
+							}
+						case mir.OpFieldAddr:
+							continue
+						case mir.OpStore:
+							if len(u.Args) == 2 && u.Args[0] == inst.ID {
+								if _, _, direct := directAllocPath(fn, inst.ID); direct {
+									continue
+								}
+							}
+						}
+						// Address of this field escapes (passed to call, stored, phi, etc.).
+						extMutatedField[fk] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 2: for each function, collect direct stores per (alloc, path) and
+	// forward matching loads when the field path is immutable.
+	total := 0
+	for _, fn := range module.Functions {
+		if fn == nil || len(fn.Blocks) == 0 {
+			continue
+		}
+		pathKey := func(path []fieldKey) string {
+			var b strings.Builder
+			for i, fk := range path {
+				if i > 0 {
+					b.WriteByte('.')
+				}
+				fmt.Fprintf(&b, "%d", fk.index)
+			}
+			return b.String()
+		}
+		// Intra-block store-to-load forwarding on direct local allocation paths.
+		// Handles mutable local structs (e.g. a.Value = a.Value.Resolve()) where
+		// a field is stored and immediately reloaded in the same block before
+		// any clobbering store or escaping call.
+		nonDirectCache := make(map[*mir.Inst]bool)
+		hasNonDirect := func(alloc *mir.Inst) bool {
+			if v, ok := nonDirectCache[alloc]; ok {
+				return v
+			}
+			v := allocHasNonDirectStore(fn, alloc)
+			nonDirectCache[alloc] = v
+			return v
+		}
+		intraRemoved := make(map[*mir.Inst]bool)
+		intraChanged := 0
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			localVal := make(map[*mir.Inst]map[string]mir.ValueID)
+			clobberAliased := func() {
+				for a := range localVal {
+					if hasNonDirect(a) {
+						delete(localVal, a)
+					}
+				}
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				switch inst.Operation {
+				case mir.OpStore:
+					if len(inst.Args) != 2 {
+						continue
+					}
+					if alloc, path, direct := directAllocPath(fn, inst.Args[0]); direct {
+						if len(path) == 0 {
+							delete(localVal, alloc)
+							if val := fn.Value(inst.Args[1]); val != nil && val.Type != nil &&
+								(isScalar(val.Type) || isStringType(val.Type) || isNilableIRType(val.Type)) {
+								localVal[alloc] = map[string]mir.ValueID{"": inst.Args[1]}
+							}
+						} else {
+							m := localVal[alloc]
+							if m == nil {
+								m = make(map[string]mir.ValueID)
+								localVal[alloc] = m
+							}
+							m[pathKey(path)] = inst.Args[1]
+						}
+					} else {
+						clobberAliased()
+					}
+				case mir.OpCall:
+					if inst.Call == nil || (inst.Call.Builtin != "len" && inst.Call.Builtin != "cap") {
+						clobberAliased()
+					}
+				case mir.OpRunDefers:
+					clobberAliased()
+				case mir.OpUnOp:
+					if inst.Token != token.MUL || len(inst.Args) != 1 || inst.ID == mir.NoValue || inst.Type == nil {
+						continue
+					}
+					if !isScalar(inst.Type) && !isStringType(inst.Type) && !isNilableIRType(inst.Type) {
+						continue
+					}
+					if alloc, path, direct := directAllocPath(fn, inst.Args[0]); direct {
+						if m := localVal[alloc]; m != nil {
+							if repl, ok := m[pathKey(path)]; ok && repl != mir.NoValue {
+								if rv := fn.Value(repl); rv != nil && rv.Type != nil && mir.SameType(types.Unalias(rv.Type), types.Unalias(inst.Type)) {
+									mir.ReplaceValueUses(fn, inst.ID, repl)
+									intraRemoved[inst] = true
+									intraChanged++
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if intraChanged > 0 {
+			eraseRemovedInsts(fn, intraRemoved)
+			mir.RebuildValueUsers(fn)
+			total += intraChanged
+		}
+		type storeInfo struct {
+			count   int
+			sameVal bool
+			inst    *mir.Inst
+			index   int
+			all     []*mir.Inst
+		}
+		allocStores := make(map[*mir.Inst]map[string]*storeInfo)
+		allocWholeStore := make(map[*mir.Inst]bool)
+		instOrder := make(map[*mir.Inst]int)
+		for _, blk := range fn.Blocks {
+			for idx, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				instOrder[inst] = idx
+				if inst.Operation != mir.OpStore || len(inst.Args) != 2 {
+					continue
+				}
+				alloc, path, direct := directAllocPath(fn, inst.Args[0])
+				if !direct {
+					continue
+				}
+				if len(path) == 0 {
+					val := fn.Value(inst.Args[1])
+					if val == nil || val.Type == nil || (!isScalar(val.Type) && !isStringType(val.Type) && !isNilableIRType(val.Type)) {
+						allocWholeStore[alloc] = true
+						continue
+					}
+					if !allocOnlyDirectLoadStoreIR(fn, alloc) {
+						allocWholeStore[alloc] = true
+						continue
+					}
+				} else if val := fn.Value(inst.Args[1]); val != nil && val.Type != nil {
+					if _, isSt := types.Unalias(val.Type).Underlying().(*types.Struct); isSt {
+						allocWholeStore[alloc] = true
+						continue
+					}
+				}
+				m := allocStores[alloc]
+				if m == nil {
+					m = make(map[string]*storeInfo)
+					allocStores[alloc] = m
+				}
+				pk := pathKey(path)
+				si := m[pk]
+				if si == nil {
+					si = &storeInfo{inst: inst, index: idx, sameVal: true}
+					m[pk] = si
+				} else if si.inst.Args[1] != inst.Args[1] {
+					si.sameVal = false
+				}
+				si.count++
+				si.all = append(si.all, inst)
+			}
+		}
+
+		var dt *domTree
+		if len(fn.Blocks) > 1 {
+			dt = buildDomTree(fn)
+		}
+		blockInCycle := func(target *mir.Block) bool {
+			seen := make(map[*mir.Block]bool)
+			var queue []*mir.Block
+			for _, s := range target.Successors {
+				if s == target {
+					return true
+				}
+				if s != nil && !seen[s] {
+					seen[s] = true
+					queue = append(queue, s)
+				}
+			}
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				for _, s := range cur.Successors {
+					if s == target {
+						return true
+					}
+					if s != nil && !seen[s] {
+						seen[s] = true
+						queue = append(queue, s)
+					}
+				}
+			}
+			return false
+		}
+		removed := make(map[*mir.Inst]bool)
+		for _, blk := range fn.Blocks {
+			for idx, inst := range blk.Instructions {
+				if inst == nil || inst.Operation != mir.OpUnOp || inst.Token != token.MUL || len(inst.Args) != 1 || inst.ID == mir.NoValue || inst.Type == nil {
+					continue
+				}
+				if !isScalar(inst.Type) && !isStringType(inst.Type) && !isNilableIRType(inst.Type) {
+					continue
+				}
+				alloc, path, direct := directAllocPath(fn, inst.Args[0])
+				if !direct || allocWholeStore[alloc] {
+					continue
+				}
+				if len(path) == 0 && !allocOnlyDirectLoadStoreIR(fn, alloc) {
+					continue
+				}
+				mutated := false
+				if allocHasNonDirectStore(fn, alloc) {
+					if av := fn.Value(alloc.ID); av != nil && av.Type != nil {
+						if ptr, ok := types.Unalias(av.Type).Underlying().(*types.Pointer); ok {
+							if _, isArr := types.Unalias(ptr.Elem()).Underlying().(*types.Array); isArr {
+								mutated = true
+							}
+						}
+					}
+					for _, fk := range path {
+						if extMutatedStruct[fk.typ] || extMutatedField[fk] {
+							mutated = true
+							break
+						}
+					}
+				}
+				if mutated {
+					continue
+				}
+				pk := pathKey(path)
+				var si *storeInfo
+				if m := allocStores[alloc]; m != nil {
+					si = m[pk]
+				}
+				var repl mir.ValueID
+				if si == nil {
+					repl = fn.NewConst(sroaZeroConst(inst.Type), inst.Type)
+				} else if (si.count == 1 || si.sameVal) && !blockInCycle(si.inst.Block) {
+					if blk == si.inst.Block {
+						if idx <= si.index {
+							continue
+						}
+					} else if dt == nil || !dt.dominates(si.inst.Block.Index, blk.Index) {
+						continue
+					}
+					repl = si.inst.Args[1]
+				} else if !hasNonDirect(alloc) && dt != nil && len(si.all) > 1 {
+					// General reaching-store forwarding for non-aliased local
+					// allocations with multiple stores (e.g. a peeled loop
+					// iteration before a loop body that updates the same struct).
+					// Find the deepest dominating store block B_S != blk and verify
+					// via backward BFS from blk to B_S that no other store to
+					// (alloc, pk) can execute between B_S and this load.
+					var domStore *mir.Inst
+					hasStoreInBlk := false
+					hasStoreBeforeLoad := false
+					storeBlocks := make(map[*mir.Block]bool, len(si.all))
+					for _, st := range si.all {
+						if st == nil || st.Block == nil {
+							continue
+						}
+						storeBlocks[st.Block] = true
+						if st.Block == blk {
+							hasStoreInBlk = true
+							if instOrder[st] < idx {
+								hasStoreBeforeLoad = true
+							}
+							continue
+						}
+						if !dt.dominates(st.Block.Index, blk.Index) {
+							continue
+						}
+						if domStore == nil ||
+							(st.Block == domStore.Block && instOrder[st] > instOrder[domStore]) ||
+							(st.Block != domStore.Block && dt.dominates(domStore.Block.Index, st.Block.Index)) {
+							domStore = st
+						}
+					}
+					if domStore == nil || hasStoreBeforeLoad {
+						continue
+					}
+					clobbered := false
+					visited := make(map[*mir.Block]bool)
+					queue := make([]*mir.Block, 0, len(blk.Predecessors))
+					for _, p := range blk.Predecessors {
+						if p == nil || p == domStore.Block || visited[p] {
+							continue
+						}
+						visited[p] = true
+						queue = append(queue, p)
+					}
+					for len(queue) > 0 {
+						cur := queue[0]
+						queue = queue[1:]
+						if cur == blk {
+							if hasStoreInBlk {
+								clobbered = true
+								break
+							}
+						} else if storeBlocks[cur] {
+							clobbered = true
+							break
+						}
+						for _, p := range cur.Predecessors {
+							if p == nil || p == domStore.Block || visited[p] {
+								continue
+							}
+							visited[p] = true
+							queue = append(queue, p)
+						}
+					}
+					if clobbered {
+						continue
+					}
+					repl = domStore.Args[1]
+				} else {
+					continue
+				}
+				if repl == mir.NoValue {
+					continue
+				}
+				replaceValueUsesIR(fn, inst.ID, repl)
+				removed[inst] = true
+				total++
+			}
+		}
+		if len(removed) > 0 {
+			eraseRemovedInsts(fn, removed)
+		}
+	}
+	return total
 }
 
 func findNextInlinableCallIR(
@@ -2608,7 +5122,7 @@ func findNextInlinableCallIR(
 			if _, ok := funcIdx[callee]; !ok {
 				continue
 			}
-			if entrySet[callee] || recursive[callee] {
+			if entrySet[callee] {
 				continue
 			}
 			if !isInlineEligibleCalleeIR(module, caller, callee, inst, callSiteCount[callee], recursive[callee], sizes, hooks) {
@@ -2949,10 +5463,11 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 	provenanceInline := calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks) || mandatoryNonABI
 	microInline := provenanceInline && isMicroInlineCalleeIR(module, caller, callee, call)
 	pureLeafMicro := isPureLeafMicroCalleeIR(module, caller, callee, call)
-	if caller.PkgPath != callee.PkgPath && !microInline && !pureLeafMicro && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline {
+	if caller.PkgPath != callee.PkgPath && !microInline && !pureLeafMicro && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline && !isConstructorCalleeIR(module, caller, callee, call) {
 		return false
 	}
-	if (callee.Synthetic != "" && (!provenanceInline || len(callee.TypeArgs) == 0)) || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || callee.Recover != nil {
+	recoverOnlyDefer := module != nil && caller == module.Entry && isRecoverOnlyDeferCalleeIR(callee)
+	if (callee.Synthetic != "" && !pureLeafMicro && (!provenanceInline || len(callee.TypeArgs) == 0)) || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || (callee.Recover != nil && !recoverOnlyDefer) {
 		return false
 	}
 	if hasNoInlineDirectiveIR(callee) {
@@ -2967,7 +5482,7 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 	constructorInline := isConstructorCalleeIR(module, caller, callee, call)
 	if !forwardingWrapper && !stringHelper && !microInline && callee.Signature != nil {
 		res := callee.Signature.Results()
-		if !provenanceInline {
+		if !provenanceInline && !constructorInline {
 			if res.Len() > 1 {
 				return false
 			}
@@ -3000,8 +5515,9 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 		}
 		if res.Len() == 1 && !constructorInline && calleeReturnsLocalBackingIR(callee) {
 			_, returnsSlice := types.Unalias(res.At(0).Type()).Underlying().(*types.Slice)
+			returnsString := isStringType(res.At(0).Type())
 			nonRoot := module == nil || module.Entry == nil || callee.PkgPath != module.Entry.PkgPath
-			if !(provenanceInline && returnsSlice && nonRoot) {
+			if !(provenanceInline && (returnsSlice || returnsString) && nonRoot) {
 				return false
 			}
 		}
@@ -3020,7 +5536,7 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 				continue
 			}
 		}
-		if !provenanceInline && !microInline {
+		if !provenanceInline && !microInline && !pureLeafMicro && !constructorInline {
 			if !isInlineSafeNonSliceParamTypeIR(pv.Type) {
 				return false
 			}
@@ -3035,9 +5551,7 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 		}
 		argID := call.Call.Args[k]
 		if arg := caller.Value(argID); arg != nil && arg.IsNil() {
-			if _, isSlice := types.Unalias(pv.Type).Underlying().(*types.Slice); !isSlice {
-				return false
-			}
+			continue
 		}
 		// Never inline calls passing kernel-field/borrowed kernel pointers so
 		// kernel field escape diagnostics remain intact.
@@ -3075,10 +5589,14 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 				continue
 			}
 			switch inst.Operation {
-			case mir.OpDefer, mir.OpGo, mir.OpRunDefers, mir.OpMakeChan:
+			case mir.OpDefer, mir.OpRunDefers:
+				if !recoverOnlyDefer {
+					return false
+				}
+			case mir.OpGo, mir.OpMakeChan:
 				return false
 			case mir.OpMakeClosure:
-				if !returnsFunc {
+				if !returnsFunc && !recoverOnlyDefer {
 					return false
 				}
 			case mir.OpPanic:
@@ -3088,8 +5606,14 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 			case mir.OpReturn:
 				hasReturn = true
 			case mir.OpCall:
-				if inst.Call == nil || inst.Call.IsInvoke || inst.Call.Builtin == "recover" {
+				if inst.Call == nil || inst.Call.Builtin == "recover" {
 					return false
+				}
+				if inst.Call.IsInvoke {
+					if !provenanceInline {
+						return false
+					}
+					continue
 				}
 				if inst.Call.StaticCallee == nil && inst.Call.StaticExt == nil && inst.Call.Builtin == "" {
 					isFuncParam := false
@@ -3099,7 +5623,7 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 							break
 						}
 					}
-					if !isFuncParam {
+					if !isFuncParam && !provenanceInline {
 						return false
 					}
 				}
@@ -3170,7 +5694,9 @@ func isInlineSafeTypeSeenIR(typ types.Type, seen map[types.Type]bool, inStruct, 
 		}
 		return isInlineSafeTypeSeenIR(u.Elem(), seen, inStruct, allowNil, allowSlice)
 	case *types.Interface:
-		return allowSlice && inStruct && u.NumMethods() == 0
+		return allowSlice
+	case *types.Signature:
+		return allowSlice && inStruct
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
 			if !isInlineSafeTypeSeenIR(u.Field(i).Type(), seen, true, allowNil, allowSlice) {
@@ -3226,6 +5752,29 @@ func remapInstOperandsIR(ci, oi *mir.Inst, mapVal func(mir.ValueID) mir.ValueID,
 
 func inlineCallSiteIR(module *mir.Module, caller *mir.Func, callBlock *mir.Block, callIdx int, callee *mir.Func) bool {
 	call := callBlock.Instructions[callIdx]
+	stripRecoverDefers := isRecoverOnlyDeferCalleeIR(callee)
+	caller.NoPanicDefer = caller.NoPanicDefer || callee.NoPanicDefer || stripRecoverDefers
+	skipInsts := make(map[*mir.Inst]bool)
+	if stripRecoverDefers {
+		for _, blk := range callee.Blocks {
+			if blk == nil || blk == callee.Recover {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				if inst.Operation == mir.OpDefer || inst.Operation == mir.OpRunDefers {
+					skipInsts[inst] = true
+					if inst.Operation == mir.OpDefer && inst.Call != nil {
+						if fv := callee.Value(inst.Call.Value); fv != nil && fv.Def != nil && fv.Def.Operation == mir.OpMakeClosure && len(fv.Users) == 1 {
+							skipInsts[fv.Def] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	if len(caller.Values) == 0 {
 		caller.Values = []*mir.Value{nil}
 	}
@@ -3283,20 +5832,26 @@ func inlineCallSiteIR(module *mir.Module, caller *mir.Func, callBlock *mir.Block
 	}
 
 	// Allocate cloned callee blocks and instructions (pass 1: ValueIDs).
-	clonedBlocks := make([]*mir.Block, len(callee.Blocks))
+	clonedBlocks := make([]*mir.Block, 0, len(callee.Blocks))
 	blockMap := make(map[*mir.Block]*mir.Block, len(callee.Blocks))
-	for i, oldBlk := range callee.Blocks {
+	for _, oldBlk := range callee.Blocks {
+		if stripRecoverDefers && oldBlk == callee.Recover {
+			continue
+		}
 		nb := &mir.Block{Function: caller}
-		clonedBlocks[i] = nb
+		clonedBlocks = append(clonedBlocks, nb)
 		blockMap[oldBlk] = nb
 	}
 
 	instMap := make(map[*mir.Inst]*mir.Inst, functionIRInsnCount(callee))
-	for i, oldBlk := range callee.Blocks {
-		newBlk := clonedBlocks[i]
+	for _, oldBlk := range callee.Blocks {
+		newBlk, ok := blockMap[oldBlk]
+		if !ok {
+			continue
+		}
 		newBlk.Instructions = make([]*mir.Inst, 0, len(oldBlk.Instructions))
 		for _, oldInst := range oldBlk.Instructions {
-			if oldInst.Operation == mir.OpReturn {
+			if oldInst.Operation == mir.OpReturn || skipInsts[oldInst] {
 				continue
 			}
 			ci := &mir.Inst{
@@ -3351,10 +5906,16 @@ func inlineCallSiteIR(module *mir.Module, caller *mir.Func, callBlock *mir.Block
 	if numResults > 1 {
 		multiReturns = make([][]mir.PhiEdge, numResults)
 	}
-	for i, oldBlk := range callee.Blocks {
-		newBlk := clonedBlocks[i]
+	for _, oldBlk := range callee.Blocks {
+		newBlk, ok := blockMap[oldBlk]
+		if !ok {
+			continue
+		}
 		hasReturn := false
 		for _, oldInst := range oldBlk.Instructions {
+			if skipInsts[oldInst] {
+				continue
+			}
 			if oldInst.Operation == mir.OpReturn {
 				hasReturn = true
 				if numResults > 1 {
@@ -3554,20 +6115,20 @@ func inlineCallSiteIR(module *mir.Module, caller *mir.Func, callBlock *mir.Block
 	}
 
 	// Update module.CallEdges and caller.Calls.
-	removedEdge := (*mir.CallEdge)(nil)
+	removedEdges := make(map[*mir.CallEdge]bool)
 	keptCallerCalls := caller.Calls[:0]
 	for _, edge := range caller.Calls {
 		if edge.CallSite == call {
-			removedEdge = edge
+			removedEdges[edge] = true
 			continue
 		}
 		keptCallerCalls = append(keptCallerCalls, edge)
 	}
 	caller.Calls = keptCallerCalls
-	if removedEdge != nil {
+	if len(removedEdges) > 0 {
 		keptModEdges := module.CallEdges[:0]
 		for _, edge := range module.CallEdges {
-			if edge == removedEdge {
+			if removedEdges[edge] {
 				continue
 			}
 			keptModEdges = append(keptModEdges, edge)
@@ -4695,8 +7256,8 @@ func fuseFuncReturningProducersIR(m *mir.Module, skipMemoryRefs bool) int {
 			}
 			for _, inst := range blk.Instructions {
 				if inst == nil || inst.Operation != mir.OpCall || inst.Call == nil ||
-					inst.Call.IsInvoke || inst.Call.StaticCallee != nil || inst.Call.StaticExt != nil ||
-					inst.Call.Builtin != "" || inst.Call.Value == mir.NoValue {
+					inst.Call.IsInvoke || (inst.Call.StaticCallee != nil && len(inst.Call.StaticCallee.FreeVars) == 0) ||
+					inst.Call.StaticExt != nil || inst.Call.Builtin != "" || inst.Call.Value == mir.NoValue {
 					continue
 				}
 				target, caps, ok := resolveLocalClosureCallTargetIR(fn, inst.Call.Value)
@@ -5497,22 +8058,156 @@ func foldClosedWorldInterfaceOpsIR(module *mir.Module) int {
 
 				src := fn.Value(inst.Args[0])
 				isRootFn := module.Entry != nil && fn.PkgPath == module.Entry.PkgPath
-				if src != nil && src.Def != nil && src.Def.Operation == mir.OpMakeInterface && len(src.Def.Args) == 1 {
-					if !isRootFn || isErrorType(src.Type) || isErrorType(asserted) {
-						cv := fn.Value(src.Def.Args[0])
-						if cv != nil && cv.Type != nil {
+				if src != nil && src.IsConst() && src.Const == nil {
+					foldKnown = true
+					matched = false
+				} else if src != nil && src.Def != nil && src.Def.Operation == mir.OpMakeInterface && len(src.Def.Args) == 1 {
+					cv := fn.Value(src.Def.Args[0])
+					if cv != nil && cv.Type != nil {
+						allowRootFold := !isRootFn || isErrorType(src.Type)
+						if !allowRootFold && fn.Source != nil && fn.Source.Fset != nil && inst.Position.IsValid() && fn.Pos.IsValid() {
+							allowRootFold = fn.Source.Fset.File(inst.Position) != fn.Source.Fset.File(fn.Pos)
+						}
+						if allowRootFold {
 							foldKnown = true
-							if types.Identical(types.Unalias(cv.Type), asserted) || types.AssignableTo(cv.Type, asserted) {
+							if mir.SameType(types.Unalias(cv.Type), asserted) || types.AssignableTo(cv.Type, asserted) {
 								matched = true
 								matchedVal = cv.ID
 							}
 						}
 					}
-				} else if iface, isIface := asserted.Underlying().(*types.Interface); isIface && iface.NumMethods() > 0 {
-					if !isRootFn || isErrorType(src.Type) {
-						if len(closedWorldInterfaceImplementersIR(module, iface)) == 0 {
+				} else if src != nil && src.Def != nil && src.Def.Operation == mir.OpPhi && len(src.Def.PhiEdges) > 0 {
+					// Collect concrete types already excluded by dominating
+					// false edges of `_, ok := src.(T)` type assertions.
+					var excludedTypes []types.Type
+					curBlk := blk
+					for steps := 0; curBlk != nil && steps < 16; steps++ {
+						if len(curBlk.Predecessors) != 1 {
+							break
+						}
+						pred := curBlk.Predecessors[0]
+						if len(pred.Instructions) > 0 {
+							term := pred.Instructions[len(pred.Instructions)-1]
+							if term.Operation == mir.OpIf && len(term.Args) == 1 && len(term.Targets) == 2 && term.Targets[1] == curBlk {
+								if cond := fn.Value(term.Args[0]); cond != nil && cond.Def != nil &&
+									cond.Def.Operation == mir.OpExtract && cond.Def.FieldIdx == 1 && len(cond.Def.Args) == 1 {
+									if ta := fn.Value(cond.Def.Args[0]); ta != nil && ta.Def != nil &&
+										ta.Def.Operation == mir.OpTypeAssert && ta.Def.CommaOk &&
+										len(ta.Def.Args) == 1 && ta.Def.Args[0] == src.ID && ta.Def.Asserted != nil {
+										excludedTypes = append(excludedTypes, types.Unalias(ta.Def.Asserted))
+									}
+								}
+							}
+						}
+						curBlk = pred
+					}
+					isExcluded := func(ct types.Type) bool {
+						for _, ex := range excludedTypes {
+							if mir.SameType(types.Unalias(ct), ex) || types.AssignableTo(ct, ex) {
+								return true
+							}
+						}
+						return false
+					}
+					var remVals []mir.ValueID
+					var remTypes []types.Type
+					hasNilEdge := false
+					allKnown := true
+					var collectEdges func(id mir.ValueID, depth int)
+					collectEdges = func(id mir.ValueID, depth int) {
+						if !allKnown || depth > 4 {
+							allKnown = false
+							return
+						}
+						v := fn.Value(id)
+						if v == nil {
+							allKnown = false
+							return
+						}
+						if v.IsConst() && v.Const == nil {
+							hasNilEdge = true
+							return
+						}
+						if v.Def == nil {
+							allKnown = false
+							return
+						}
+						switch v.Def.Operation {
+						case mir.OpChangeType, mir.OpChangeInterface:
+							if len(v.Def.Args) == 1 {
+								collectEdges(v.Def.Args[0], depth+1)
+								return
+							}
+						case mir.OpMakeInterface:
+							if len(v.Def.Args) == 1 {
+								if cv := fn.Value(v.Def.Args[0]); cv != nil && cv.Type != nil {
+									if !isExcluded(cv.Type) {
+										remVals = append(remVals, cv.ID)
+										remTypes = append(remTypes, cv.Type)
+									}
+									return
+								}
+							}
+						case mir.OpPhi:
+							if len(v.Def.PhiEdges) == 0 {
+								allKnown = false
+								return
+							}
+							for _, pe := range v.Def.PhiEdges {
+								collectEdges(pe.Value, depth+1)
+							}
+							return
+						}
+						allKnown = false
+					}
+					collectEdges(src.ID, 0)
+					if allKnown {
+						anyMatch := false
+						allMatch := !hasNilEdge && len(remTypes) > 0
+						for _, ct := range remTypes {
+							if mir.SameType(types.Unalias(ct), asserted) || types.AssignableTo(ct, asserted) {
+								anyMatch = true
+							} else {
+								allMatch = false
+							}
+						}
+						if !anyMatch {
 							foldKnown = true
 							matched = false
+						} else if allMatch {
+							// If only the ok boolean is used (extract 1) or all
+							// remaining edges carry the same value, fold to true.
+							allSameVal := true
+							for _, rv := range remVals[1:] {
+								if rv != remVals[0] {
+									allSameVal = false
+									break
+								}
+							}
+							valUsed := false
+							if taVal := fn.Value(inst.ID); taVal != nil {
+								for _, u := range taVal.Users {
+									if u != nil && (u.Operation != mir.OpExtract || u.FieldIdx != 1) {
+										valUsed = true
+										break
+									}
+								}
+							}
+							if allSameVal || !valUsed {
+								foldKnown = true
+								matched = true
+								matchedVal = remVals[0]
+							}
+						}
+					}
+				}
+				if !foldKnown {
+					if iface, isIface := asserted.Underlying().(*types.Interface); isIface && iface.NumMethods() > 0 {
+						if !isRootFn || isErrorType(src.Type) || (src != nil && src.Kind != mir.ValParam) {
+							if len(closedWorldInterfaceImplementersIR(module, iface)) == 0 {
+								foldKnown = true
+								matched = false
+							}
 						}
 					}
 				}
@@ -5735,6 +8430,130 @@ func pruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 							continue
 						}
 						lhs, rhs := fn.Value(inst.Args[0]), fn.Value(inst.Args[1])
+						if lhs != nil && rhs != nil && (inst.Token == token.EQL || inst.Token == token.NEQ) {
+							var nonNil func(*mir.Value) bool
+							nonNil = func(v *mir.Value) bool {
+								if v == nil {
+									return false
+								}
+								if v.Kind == mir.ValFunc {
+									return true
+								}
+								if v.Def == nil {
+									return false
+								}
+								switch v.Def.Operation {
+								case mir.OpAlloc, mir.OpMakeInterface, mir.OpMakeClosure:
+									return true
+								case mir.OpChangeType:
+									if len(v.Def.Args) == 1 {
+										return nonNil(fn.Value(v.Def.Args[0]))
+									}
+								}
+								return false
+							}
+							bothNil := lhs.IsNil() && rhs.IsNil() && isNilableIRType(lhs.Type) && isNilableIRType(rhs.Type)
+							different := lhs.IsNil() && nonNil(rhs) || rhs.IsNil() && nonNil(lhs)
+							if bothNil || different {
+								equal := bothNil
+								if inst.Token == token.NEQ {
+									equal = !equal
+								}
+								cID := fn.NewConst(constant.MakeBool(equal), inst.Type)
+								replaceValueUsesIR(fn, inst.ID, cID)
+								removed[inst], folded = true, true
+								continue
+							}
+							// Non-empty tail subslice s[i:] under dominating i < len(s) (or any
+							// string s under dominating len(s) > 0 / s != "") is never "".
+							isEmptyStr := func(v *mir.Value) bool {
+								return v.IsConst() && v.Const != nil && v.Const.Kind() == constant.String && constant.StringVal(v.Const) == ""
+							}
+							if (isEmptyStr(lhs) && (isNonEmptyTailSubsliceIR(fn, rhs) || isNonEmptyStringUnderDomIR(fn, rhs, inst.Block))) ||
+								(isEmptyStr(rhs) && (isNonEmptyTailSubsliceIR(fn, lhs) || isNonEmptyStringUnderDomIR(fn, lhs, inst.Block))) {
+								cID := fn.NewConst(constant.MakeBool(inst.Token == token.NEQ), inst.Type)
+								replaceValueUsesIR(fn, inst.ID, cID)
+								removed[inst], folded = true, true
+								continue
+							}
+						}
+						// len(s[i:]) under dominating i < len(s) or len(s) under dominating len(s) > 0 is >= 1.
+						if lhs != nil && rhs != nil {
+							isNonEmptyLen := func(v *mir.Value) bool {
+								if v.Def == nil || v.Def.Operation != mir.OpCall || v.Def.Call == nil || v.Def.Call.Builtin != "len" || len(v.Def.Call.Args) != 1 {
+									return false
+								}
+								arg := fn.Value(v.Def.Call.Args[0])
+								return isNonEmptyTailSubsliceIR(fn, arg) || isNonEmptyStringUnderDomIR(fn, arg, inst.Block)
+							}
+							if isNonEmptyLen(lhs) && rhs.IsConst() && rhs.Const != nil && rhs.Const.Kind() == constant.Int {
+								if c, ok := constant.Int64Val(rhs.Const); ok {
+									var res bool
+									var known bool
+									switch inst.Token {
+									case token.LSS:
+										if c <= 1 {
+											res, known = false, true
+										}
+									case token.LEQ, token.EQL:
+										if c <= 0 {
+											res, known = false, true
+										}
+									case token.GEQ:
+										if c <= 1 {
+											res, known = true, true
+										}
+									case token.GTR, token.NEQ:
+										if c <= 0 {
+											res, known = true, true
+										}
+									}
+									if known {
+										cID := fn.NewConst(constant.MakeBool(res), inst.Type)
+										replaceValueUsesIR(fn, inst.ID, cID)
+										removed[inst], folded = true, true
+										continue
+									}
+								}
+							}
+							if inst.Token == token.GEQ && rhs.IsConst() && rhs.Const != nil && rhs.Const.Kind() == constant.Int {
+								if bound, ok := constant.Int64Val(rhs.Const); ok {
+									if maxVal, ok := monotonicPhiUpperBoundIR(fn, lhs); ok && maxVal < bound {
+										cID := fn.NewConst(constant.MakeBool(false), inst.Type)
+										replaceValueUsesIR(fn, inst.ID, cID)
+										removed[inst], folded = true, true
+										continue
+									}
+								}
+							}
+							// Monotonic loop phi: if every non-backedge input is >= c and
+							// every backedge input is phi + k (k >= 0), then phi < c is always false.
+							if inst.Token == token.LSS {
+								var bound int64
+								var hasBound bool
+								if rhs.IsConst() && rhs.Const != nil && rhs.Const.Kind() == constant.Int {
+									bound, hasBound = constant.Int64Val(rhs.Const)
+									if hasBound {
+										if minVal, ok := monotonicPhiLowerBoundIR(fn, lhs); ok && minVal >= bound {
+											cID := fn.NewConst(constant.MakeBool(false), inst.Type)
+											replaceValueUsesIR(fn, inst.ID, cID)
+											removed[inst], folded = true, true
+											continue
+										}
+									}
+								} else if rhs.Def != nil && rhs.Def.Operation == mir.OpCall && rhs.Def.Call != nil && rhs.Def.Call.Builtin == "len" && len(rhs.Def.Call.Args) == 1 {
+									bound, hasBound = staticSeqLenUpperBoundIR(fn, rhs.Def.Call.Args[0], make(map[mir.ValueID]bool), 0)
+								}
+								if hasBound {
+									if headroom, ok := staticSliceHeadroomLowerBoundIR(fn, lhs); ok && headroom >= bound {
+										cID := fn.NewConst(constant.MakeBool(false), inst.Type)
+										replaceValueUsesIR(fn, inst.ID, cID)
+										removed[inst], folded = true, true
+										continue
+									}
+								}
+							}
+						}
 						if lhs != nil && rhs != nil && lhs.IsConst() && rhs.IsConst() && lhs.Const != nil && rhs.Const != nil {
 							if lhs.Const.Kind() == rhs.Const.Kind() {
 								var res bool
@@ -5906,6 +8725,603 @@ func FoldClosedWorldInterfaceOpsIR(module *mir.Module) int {
 // for typ in module.
 func ClosedWorldTypeIDIR(module *mir.Module, typ types.Type) (uint64, bool) {
 	return closedWorldTypeIDIR(module, typ)
+}
+
+// staticSliceHeadroomLowerBoundIR proves a lower bound on either `cap(buf)` or
+// `cap(buf) - len(buf)` for fixed-capacity scratchpad buffers so stdlib
+// pre-allocation checks (`if cap(buf)-len(buf) < len(s)`) fold to false when
+// the scratchpad is provably large enough.
+func staticSliceHeadroomLowerBoundIR(fn *mir.Func, v *mir.Value) (int64, bool) {
+	if fn == nil || v == nil || v.Def == nil {
+		return 0, false
+	}
+	if v.Def.Operation == mir.OpCall && v.Def.Call != nil && v.Def.Call.Builtin == "cap" && len(v.Def.Call.Args) == 1 {
+		return staticSeqCapLowerBoundIR(fn, v.Def.Call.Args[0], make(map[mir.ValueID]bool))
+	}
+	if v.Def.Operation == mir.OpBinOp && v.Def.Token == token.SUB && len(v.Def.Args) == 2 {
+		lv, rv := fn.Value(v.Def.Args[0]), fn.Value(v.Def.Args[1])
+		if rv != nil && rv.Def != nil && rv.Def.Operation == mir.OpCall && rv.Def.Call != nil && rv.Def.Call.Builtin == "len" && len(rv.Def.Call.Args) == 1 {
+			bufID := rv.Def.Call.Args[0]
+			var capMin int64
+			var capOK bool
+			if lv != nil && lv.IsConst() && lv.Const != nil && lv.Const.Kind() == constant.Int {
+				capMin, capOK = constant.Int64Val(lv.Const)
+			} else if lv != nil && lv.Def != nil && lv.Def.Operation == mir.OpCall && lv.Def.Call != nil && lv.Def.Call.Builtin == "cap" && len(lv.Def.Call.Args) == 1 &&
+				lv.Def.Call.Args[0] == bufID {
+				capMin, capOK = staticSeqCapLowerBoundIR(fn, bufID, make(map[mir.ValueID]bool))
+			}
+			if !capOK {
+				return 0, false
+			}
+			lenMax, lenOK := staticSeqLenUpperBoundIR(fn, bufID, make(map[mir.ValueID]bool), 0)
+			if !lenOK || lenMax < 0 || capMin < lenMax {
+				return 0, false
+			}
+			return capMin - lenMax, true
+		}
+	}
+	return 0, false
+}
+
+func staticSeqCapLowerBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool) (int64, bool) {
+	if fn == nil || id == mir.NoValue || seen[id] {
+		return 0, false
+	}
+	seen[id] = true
+	defer delete(seen, id)
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return 0, false
+	}
+	switch v.Def.Operation {
+	case mir.OpChangeType:
+		if len(v.Def.Args) == 1 {
+			return staticSeqCapLowerBoundIR(fn, v.Def.Args[0], seen)
+		}
+	case mir.OpAlloc:
+		if v.Type != nil {
+			if ptr, ok := types.Unalias(v.Type).Underlying().(*types.Pointer); ok {
+				if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+					return arr.Len(), true
+				}
+			}
+		}
+	case mir.OpMakeSlice:
+		capIdx := 1
+		if len(v.Def.Args) < 2 || v.Def.Args[1] == mir.NoValue {
+			capIdx = 0
+		}
+		if capIdx < len(v.Def.Args) {
+			return mir.ConstantInt64(fn, v.Def.Args[capIdx])
+		}
+	case mir.OpSlice:
+		if len(v.Def.Args) >= 1 {
+			base := fn.Value(v.Def.Args[0])
+			if base == nil || base.Type == nil {
+				return 0, false
+			}
+			var baseCap int64
+			var ok bool
+			if ptr, isPtr := types.Unalias(base.Type).Underlying().(*types.Pointer); isPtr {
+				if arr, isArr := types.Unalias(ptr.Elem()).Underlying().(*types.Array); isArr {
+					baseCap, ok = arr.Len(), true
+				}
+			} else if arr, isArr := types.Unalias(base.Type).Underlying().(*types.Array); isArr {
+				baseCap, ok = arr.Len(), true
+			} else {
+				baseCap, ok = staticSeqCapLowerBoundIR(fn, v.Def.Args[0], seen)
+			}
+			if !ok {
+				return 0, false
+			}
+			low := int64(0)
+			if len(v.Def.Args) >= 2 && v.Def.Args[1] != mir.NoValue {
+				c, cOK := mir.ConstantInt64(fn, v.Def.Args[1])
+				if !cOK || c < 0 {
+					return 0, false
+				}
+				low = c
+			}
+			if len(v.Def.Args) >= 4 && v.Def.Args[3] != mir.NoValue {
+				c, cOK := mir.ConstantInt64(fn, v.Def.Args[3])
+				if !cOK || c < low {
+					return 0, false
+				}
+				baseCap = c
+			}
+			if baseCap >= low {
+				return baseCap - low, true
+			}
+		}
+	case mir.OpCall:
+		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) >= 1 {
+			return staticSeqCapLowerBoundIR(fn, v.Def.Call.Args[0], seen)
+		}
+	case mir.OpPhi:
+		var minCap int64
+		hasEdge := false
+		for _, e := range v.Def.PhiEdges {
+			if e.Value == id || seen[e.Value] || phiEdgeDependsOnIR(fn, e.Value, id, 0) {
+				continue
+			}
+			c, ok := staticSeqCapLowerBoundIR(fn, e.Value, seen)
+			if !ok {
+				return 0, false
+			}
+			if !hasEdge || c < minCap {
+				minCap = c
+				hasEdge = true
+			}
+		}
+		return minCap, hasEdge
+	}
+	return 0, false
+}
+
+func staticSeqLenUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, depth int) (int64, bool) {
+	if fn == nil || id == mir.NoValue || depth > 96 {
+		return 0, false
+	}
+	if n, ok := staticConstSeqLenIR(fn, id); ok {
+		return n, true
+	}
+	if seen[id] {
+		return 0, false
+	}
+	seen[id] = true
+	defer delete(seen, id)
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return 0, false
+	}
+	switch v.Def.Operation {
+	case mir.OpChangeType:
+		if len(v.Def.Args) == 1 {
+			return staticSeqLenUpperBoundIR(fn, v.Def.Args[0], seen, depth+1)
+		}
+	case mir.OpAlloc:
+		if v.Type != nil {
+			if ptr, ok := types.Unalias(v.Type).Underlying().(*types.Pointer); ok {
+				if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+					return arr.Len(), true
+				}
+			}
+		}
+	case mir.OpMakeSlice:
+		if len(v.Def.Args) >= 1 {
+			return mir.ConstantInt64(fn, v.Def.Args[0])
+		}
+	case mir.OpSlice:
+		if len(v.Def.Args) >= 1 {
+			if len(v.Def.Args) >= 3 && v.Def.Args[2] != mir.NoValue {
+				if hi, ok := mir.ConstantInt64(fn, v.Def.Args[2]); ok && hi >= 0 {
+					return hi, true
+				}
+			}
+			return staticSeqLenUpperBoundIR(fn, v.Def.Args[0], seen, depth+1)
+		}
+	case mir.OpCall:
+		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) == 2 {
+			baseMax, ok := staticSeqLenUpperBoundIR(fn, v.Def.Call.Args[0], seen, depth+1)
+			if !ok {
+				return 0, false
+			}
+			addMax, ok := staticSeqLenUpperBoundIR(fn, v.Def.Call.Args[1], seen, depth+1)
+			if !ok {
+				return 0, false
+			}
+			return baseMax + addMax, true
+		}
+	case mir.OpPhi:
+		// Separate non-cyclic entry edges from cyclic back-edges.
+		var entryMax int64
+		hasEntry := false
+		var backEdges []mir.ValueID
+		for _, e := range v.Def.PhiEdges {
+			if e.Value == id {
+				continue
+			}
+			if phiEdgeDependsOnIR(fn, e.Value, id, 0) {
+				backEdges = append(backEdges, e.Value)
+			} else {
+				m, ok := staticSeqLenUpperBoundIR(fn, e.Value, seen, depth+1)
+				if !ok {
+					return 0, false
+				}
+				if !hasEntry || m > entryMax {
+					entryMax = m
+					hasEntry = true
+				}
+			}
+		}
+		if !hasEntry {
+			return 0, false
+		}
+		if len(backEdges) == 0 {
+			return entryMax, true
+		}
+		// Shrinking string/slice phi (e.g. `s = s[width:]`) never grows beyond entryMax.
+		if isStringType(v.Type) {
+			return entryMax, true
+		}
+		// Loop-carried append phi: find a sibling shrinking string/slice phi or
+		// bounded induction phi in the same header block to bound total growth.
+		maxTrips, ok := headerLoopMaxTripsIR(fn, v.Def.Block)
+		if !ok || maxTrips < 0 || maxTrips > 256 {
+			return 0, false
+		}
+		var maxDelta int64
+		for _, be := range backEdges {
+			d, ok := appendDeltaFromPhiIR(fn, be, id, 0)
+			if !ok {
+				return 0, false
+			}
+			if d > maxDelta {
+				maxDelta = d
+			}
+		}
+		return entryMax + maxTrips*maxDelta, true
+	}
+	return 0, false
+}
+
+func phiEdgeDependsOnIR(fn *mir.Func, id, target mir.ValueID, depth int) bool {
+	return phiEdgeDependsOnSeenIR(fn, id, target, mir.NoValue, make(map[mir.ValueID]bool))
+}
+
+func phiEdgeDependsOnStopIR(fn *mir.Func, id, target, stopAt mir.ValueID) bool {
+	return phiEdgeDependsOnSeenIR(fn, id, target, stopAt, make(map[mir.ValueID]bool))
+}
+
+func phiEdgeDependsOnSeenIR(fn *mir.Func, id, target, stopAt mir.ValueID, seen map[mir.ValueID]bool) bool {
+	if id == target {
+		return true
+	}
+	if id == mir.NoValue || id == stopAt || seen[id] {
+		return false
+	}
+	seen[id] = true
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return false
+	}
+	switch v.Def.Operation {
+	case mir.OpChangeType, mir.OpSlice:
+		if len(v.Def.Args) >= 1 {
+			return phiEdgeDependsOnSeenIR(fn, v.Def.Args[0], target, stopAt, seen)
+		}
+	case mir.OpCall:
+		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) >= 1 {
+			return phiEdgeDependsOnSeenIR(fn, v.Def.Call.Args[0], target, stopAt, seen)
+		}
+	case mir.OpPhi:
+		for _, e := range v.Def.PhiEdges {
+			if phiEdgeDependsOnSeenIR(fn, e.Value, target, stopAt, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type appendDeltaResult struct {
+	delta int64
+	ok    bool
+}
+
+func appendDeltaFromPhiIR(fn *mir.Func, id, target mir.ValueID, depth int) (int64, bool) {
+	res := appendDeltaFromPhiMemoIR(fn, id, target, make(map[mir.ValueID]appendDeltaResult), make(map[mir.ValueID]bool))
+	return res.delta, res.ok
+}
+
+func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir.ValueID]appendDeltaResult, active map[mir.ValueID]bool) appendDeltaResult {
+	if id == target {
+		return appendDeltaResult{0, true}
+	}
+	if id == mir.NoValue || active[id] {
+		return appendDeltaResult{}
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
+	}
+	active[id] = true
+	defer delete(active, id)
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return appendDeltaResult{}
+	}
+	var out appendDeltaResult
+	switch v.Def.Operation {
+	case mir.OpChangeType:
+		if len(v.Def.Args) == 1 {
+			out = appendDeltaFromPhiMemoIR(fn, v.Def.Args[0], target, memo, active)
+		}
+	case mir.OpCall:
+		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) == 2 {
+			baseRes := appendDeltaFromPhiMemoIR(fn, v.Def.Call.Args[0], target, memo, active)
+			if baseRes.ok {
+				if addLen, ok := staticSeqLenUpperBoundIR(fn, v.Def.Call.Args[1], make(map[mir.ValueID]bool), 0); ok {
+					out = appendDeltaResult{baseRes.delta + addLen, true}
+				}
+			}
+		}
+	case mir.OpPhi:
+		var entryDelta int64
+		hasEntry := false
+		var backEdges []mir.ValueID
+		entryOK := true
+		for _, e := range v.Def.PhiEdges {
+			if e.Value == id {
+				continue
+			}
+			if phiEdgeDependsOnStopIR(fn, e.Value, id, target) {
+				backEdges = append(backEdges, e.Value)
+			} else {
+				r := appendDeltaFromPhiMemoIR(fn, e.Value, target, memo, active)
+				if !r.ok {
+					entryOK = false
+					break
+				}
+				if !hasEntry || r.delta > entryDelta {
+					entryDelta = r.delta
+					hasEntry = true
+				}
+			}
+		}
+		if entryOK && hasEntry {
+			if len(backEdges) == 0 {
+				out = appendDeltaResult{entryDelta, true}
+			} else if innerTrips, ok := headerLoopMaxTripsIR(fn, v.Def.Block); ok && innerTrips >= 0 && innerTrips <= 32 {
+				var innerDelta int64
+				backOK := true
+				for _, be := range backEdges {
+					d, ok := appendDeltaFromPhiIR(fn, be, id, 0)
+					if !ok {
+						backOK = false
+						break
+					}
+					if d > innerDelta {
+						innerDelta = d
+					}
+				}
+				if backOK {
+					out = appendDeltaResult{entryDelta + innerTrips*innerDelta, true}
+				}
+			}
+		}
+	}
+	memo[id] = out
+	return out
+}
+
+func headerLoopMaxTripsIR(fn *mir.Func, header *mir.Block) (int64, bool) {
+	if fn == nil || header == nil {
+		return 0, false
+	}
+	for _, inst := range header.Instructions {
+		if inst.Operation != mir.OpPhi {
+			break
+		}
+		if isStringType(inst.Type) {
+			for _, e := range inst.PhiEdges {
+				if n, ok := staticConstSeqLenIR(fn, e.Value); ok && n >= 0 {
+					return n, true
+				}
+			}
+		}
+	}
+	loops := PlanFunctionLoopsIR(fn, nil)
+	if nl := loops[header]; nl != nil && nl.Proven && nl.Plan.MaximumIterations >= 0 {
+		return int64(nl.Plan.MaximumIterations), true
+	}
+	return 0, false
+}
+
+// monotonicPhiUpperBoundIR returns an upper bound maxVal when v is an OpPhi
+// whose non-inductive edges are all constants <= maxVal and whose inductive
+// edges are v - k (or v + (-k)) with k >= 0 (or v itself).
+func monotonicPhiUpperBoundIR(fn *mir.Func, v *mir.Value) (int64, bool) {
+	if fn == nil || v == nil || v.Def == nil || v.Def.Operation != mir.OpPhi || len(v.Def.PhiEdges) == 0 {
+		return 0, false
+	}
+	var maxVal int64
+	hasBase := false
+	for _, e := range v.Def.PhiEdges {
+		if e.Value == v.ID {
+			continue
+		}
+		if c, ok := mir.ConstantInt64(fn, e.Value); ok {
+			if !hasBase || c > maxVal {
+				maxVal = c
+				hasBase = true
+			}
+			continue
+		}
+		ev := fn.Value(e.Value)
+		if ev != nil && ev.Def != nil && ev.Def.Operation == mir.OpBinOp && len(ev.Def.Args) == 2 {
+			if ev.Def.Token == token.SUB && ev.Def.Args[0] == v.ID {
+				if delta, ok := mir.ConstantInt64(fn, ev.Def.Args[1]); ok && delta >= 0 {
+					continue
+				}
+			}
+			if ev.Def.Token == token.ADD {
+				var delta int64
+				var ok bool
+				if ev.Def.Args[0] == v.ID {
+					delta, ok = mir.ConstantInt64(fn, ev.Def.Args[1])
+				} else if ev.Def.Args[1] == v.ID {
+					delta, ok = mir.ConstantInt64(fn, ev.Def.Args[0])
+				}
+				if ok && delta <= 0 {
+					continue
+				}
+			}
+		}
+		return 0, false
+	}
+	return maxVal, hasBase
+}
+
+// monotonicPhiLowerBoundIR returns a lower bound minVal when v is an OpPhi
+// whose non-inductive edges are all constants >= minVal and whose inductive
+// edges are v + k with constant k >= 0 (or v itself), or when v is (phi + c)
+// for such a phi (the Go SSA `for range` induction form `idx = -1; next = idx + 1`).
+func monotonicPhiLowerBoundIR(fn *mir.Func, v *mir.Value) (int64, bool) {
+	if fn == nil || v == nil || v.Def == nil {
+		return 0, false
+	}
+	if v.Def.Operation == mir.OpBinOp && v.Def.Token == token.ADD && len(v.Def.Args) == 2 {
+		if c, ok := mir.ConstantInt64(fn, v.Def.Args[1]); ok {
+			if baseMin, ok := monotonicPhiLowerBoundIR(fn, fn.Value(v.Def.Args[0])); ok {
+				return baseMin + c, true
+			}
+		}
+		if c, ok := mir.ConstantInt64(fn, v.Def.Args[0]); ok {
+			if baseMin, ok := monotonicPhiLowerBoundIR(fn, fn.Value(v.Def.Args[1])); ok {
+				return baseMin + c, true
+			}
+		}
+		return 0, false
+	}
+	if v.Def.Operation != mir.OpPhi || len(v.Def.PhiEdges) == 0 {
+		return 0, false
+	}
+	var minVal int64
+	hasBase := false
+	for _, e := range v.Def.PhiEdges {
+		if e.Value == v.ID {
+			continue
+		}
+		if c, ok := mir.ConstantInt64(fn, e.Value); ok {
+			if !hasBase || c < minVal {
+				minVal = c
+				hasBase = true
+			}
+			continue
+		}
+		ev := fn.Value(e.Value)
+		if ev != nil && ev.Def != nil && ev.Def.Operation == mir.OpBinOp && ev.Def.Token == token.ADD && len(ev.Def.Args) == 2 {
+			var delta int64
+			var ok bool
+			if ev.Def.Args[0] == v.ID {
+				delta, ok = mir.ConstantInt64(fn, ev.Def.Args[1])
+			} else if ev.Def.Args[1] == v.ID {
+				delta, ok = mir.ConstantInt64(fn, ev.Def.Args[0])
+			}
+			if ok && delta >= 0 {
+				continue
+			}
+		}
+		return 0, false
+	}
+	return minVal, hasBase
+}
+
+// isNonEmptyStringUnderDomIR reports whether string v is proven non-empty at
+// atBlk by a dominating branch guard len(v) > 0, len(v) >= 1, len(v) != 0, or v != "".
+func isNonEmptyStringUnderDomIR(fn *mir.Func, v *mir.Value, atBlk *mir.Block) bool {
+	if fn == nil || v == nil || atBlk == nil || !isStringType(v.Type) {
+		return false
+	}
+	var sliceBaseID, sliceLoID mir.ValueID
+	if v.Def != nil && v.Def.Operation == mir.OpSlice && len(v.Def.Args) >= 3 &&
+		v.Def.Args[1] != mir.NoValue && v.Def.Args[2] == mir.NoValue {
+		sliceBaseID = v.Def.Args[0]
+		sliceLoID = v.Def.Args[1]
+	}
+	isLenOf := func(x *mir.Value, seqID mir.ValueID) bool {
+		if x == nil || seqID == mir.NoValue {
+			return false
+		}
+		if x.Def != nil && x.Def.Operation == mir.OpCall &&
+			x.Def.Call != nil && x.Def.Call.Builtin == "len" &&
+			len(x.Def.Call.Args) == 1 && x.Def.Call.Args[0] == seqID {
+			return true
+		}
+		if sv := fn.Value(seqID); sv != nil && sv.IsConst() && sv.Const != nil && sv.Const.Kind() == constant.String {
+			if c, ok := mir.ConstantInt64(fn, x.ID); ok && c == int64(len(constant.StringVal(sv.Const))) {
+				return true
+			}
+		}
+		return false
+	}
+	cur := atBlk
+	for steps := 0; cur != nil && steps < 16; steps++ {
+		if len(cur.Predecessors) != 1 {
+			break
+		}
+		pred := cur.Predecessors[0]
+		if len(pred.Instructions) > 0 {
+			term := pred.Instructions[len(pred.Instructions)-1]
+			if term.Operation == mir.OpIf && len(term.Args) == 1 && len(term.Targets) == 2 {
+				cond := fn.Value(term.Args[0])
+				if cond != nil && cond.Def != nil && cond.Def.Operation == mir.OpBinOp && len(cond.Def.Args) == 2 {
+					isTrueEdge := term.Targets[0] == cur
+					isFalseEdge := term.Targets[1] == cur
+					if isTrueEdge != isFalseEdge {
+						op := cond.Def.Token
+						a0, a1 := fn.Value(cond.Def.Args[0]), fn.Value(cond.Def.Args[1])
+						isLenOfV := func(x *mir.Value) bool {
+							return isLenOf(x, v.ID)
+						}
+						isEmpty := func(x *mir.Value) bool {
+							return x != nil && x.IsConst() && x.Const != nil && x.Const.Kind() == constant.String && constant.StringVal(x.Const) == ""
+						}
+						if sliceBaseID != mir.NoValue {
+							if isTrueEdge {
+								if (cond.Def.Args[0] == sliceLoID && op == token.LSS && isLenOf(a1, sliceBaseID)) ||
+									(cond.Def.Args[1] == sliceLoID && op == token.GTR && isLenOf(a0, sliceBaseID)) {
+									return true
+								}
+							} else {
+								if (cond.Def.Args[0] == sliceLoID && op == token.GEQ && isLenOf(a1, sliceBaseID)) ||
+									(cond.Def.Args[1] == sliceLoID && op == token.LEQ && isLenOf(a0, sliceBaseID)) {
+									return true
+								}
+							}
+						}
+						if isTrueEdge {
+							if (a0 == v && isEmpty(a1) && op == token.NEQ) || (a1 == v && isEmpty(a0) && op == token.NEQ) {
+								return true
+							}
+							if isLenOfV(a0) {
+								if c, ok := mir.ConstantInt64(fn, cond.Def.Args[1]); ok {
+									if (c == 0 && (op == token.GTR || op == token.NEQ)) || (c >= 1 && op == token.GEQ) {
+										return true
+									}
+								}
+							}
+						} else {
+							if (a0 == v && isEmpty(a1) && op == token.EQL) || (a1 == v && isEmpty(a0) && op == token.EQL) {
+								return true
+							}
+							if isLenOfV(a0) {
+								if c, ok := mir.ConstantInt64(fn, cond.Def.Args[1]); ok {
+									if (c == 0 && (op == token.LEQ || op == token.EQL)) || (c == 1 && op == token.LSS) {
+										return true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		cur = pred
+	}
+	return false
+}
+
+// isNonEmptyTailSubsliceIR reports whether v is a tail subslice s[i:] whose
+// slice instruction is dominated by the true branch of i < len(s).
+func isNonEmptyTailSubsliceIR(fn *mir.Func, v *mir.Value) bool {
+	if fn == nil || v == nil || v.Def == nil || v.Def.Operation != mir.OpSlice || len(v.Def.Args) < 3 {
+		return false
+	}
+	if v.Def.Args[1] == mir.NoValue || v.Def.Args[2] != mir.NoValue {
+		return false
+	}
+	return sliceIndexGuardDominatesIR(fn, v.Def.Args[0], v.Def.Args[1], v.Def)
 }
 
 // PruneDeadBranchesIR folds statically known conditional branches and prunes

@@ -522,8 +522,12 @@ func proveInductionLoop(
 				continue
 			}
 			plan := LoopPlan{}
-			if allConstStep && startConstOK && boundConstOK {
-				if trips, ok := staticInductionTrips(startConstVal, boundConstVal, constStep, op == token.LEQ); ok {
+			if startConstOK && boundConstOK {
+				stepForMax := constStep
+				if !allConstStep {
+					stepForMax = minDelta
+				}
+				if trips, ok := staticInductionTrips(startConstVal, boundConstVal, stepForMax, op == token.LEQ); ok {
 					plan.HasStaticMaximum = true
 					plan.MaximumIterations = trips
 				}
@@ -793,6 +797,11 @@ func tracePhiDelta(
 		case token.ADD:
 			if dMin, dMax, dConst, dOK := tracePhiDelta(fn, inst.Args[0], targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited); dOK {
 				bMin, bMax, bConst, bOK := loopValueRange(fn, inst.Args[1], inst, preheader, analysis)
+				if !bOK || bMin < 1 {
+					if rMin, rMax, rOK := decodeRuneStepRange(fn, inst.Args[1], targetPhi, guardTerm); rOK {
+						bMin, bMax, bConst, bOK = rMin, rMax, false, true
+					}
+				}
 				if bOK {
 					lo, ok1 := checkedAdd64(dMin, bMin)
 					hi, ok2 := checkedAdd64(dMax, bMax)
@@ -803,6 +812,11 @@ func tracePhiDelta(
 			}
 			if dMin, dMax, dConst, dOK := tracePhiDelta(fn, inst.Args[1], targetPhi, bodyBlocks, analysis, guardTerm, preheader, visited); dOK {
 				bMin, bMax, bConst, bOK := loopValueRange(fn, inst.Args[0], inst, preheader, analysis)
+				if !bOK || bMin < 1 {
+					if rMin, rMax, rOK := decodeRuneStepRange(fn, inst.Args[0], targetPhi, guardTerm); rOK {
+						bMin, bMax, bConst, bOK = rMin, rMax, false, true
+					}
+				}
 				if bOK {
 					lo, ok1 := checkedAdd64(dMin, bMin)
 					hi, ok2 := checkedAdd64(dMax, bMax)
@@ -849,6 +863,96 @@ func tracePhiDelta(
 	default:
 	}
 	return 0, 0, false, false
+}
+
+// decodeRuneStepRange recognizes the byte-width result (index 1) of
+// unicode/utf8.DecodeRune(b[i:]) or unicode/utf8.DecodeRuneInString(s[i:])
+// inside a loop guarded by i < len(s), where the sliced input is guaranteed
+// non-empty and the returned width is always in [1, 4].
+func decodeRuneStepRange(fn *mir.Func, id, targetPhi mir.ValueID, guardTerm *mir.Inst) (int64, int64, bool) {
+	return decodeRuneStepRangeDepth(fn, id, targetPhi, guardTerm, 0)
+}
+
+func decodeRuneStepRangeDepth(fn *mir.Func, id, targetPhi mir.ValueID, guardTerm *mir.Inst, depth int) (int64, int64, bool) {
+	if depth > 6 {
+		return 0, 0, false
+	}
+	if c, ok := mir.ConstantInt64(fn, id); ok {
+		if c >= 1 && c <= 4 {
+			return c, c, true
+		}
+		return 0, 0, false
+	}
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return 0, 0, false
+	}
+	if v.Def.Operation == mir.OpPhi && len(v.Def.PhiEdges) > 0 {
+		var lo, hi int64
+		for i, edge := range v.Def.PhiEdges {
+			eLo, eHi, ok := decodeRuneStepRangeDepth(fn, edge.Value, targetPhi, guardTerm, depth+1)
+			if !ok {
+				return 0, 0, false
+			}
+			if i == 0 {
+				lo, hi = eLo, eHi
+			} else {
+				lo = min(lo, eLo)
+				hi = max(hi, eHi)
+			}
+		}
+		return lo, hi, true
+	}
+	if v.Def.Operation != mir.OpExtract || v.Def.FieldIdx != 1 || len(v.Def.Args) != 1 {
+		return 0, 0, false
+	}
+	callVal := fn.Value(v.Def.Args[0])
+	if callVal == nil || callVal.Def == nil || callVal.Def.Operation != mir.OpCall || callVal.Def.Call == nil || len(callVal.Def.Call.Args) != 1 {
+		return 0, 0, false
+	}
+	call := callVal.Def.Call
+	var pkg, name string
+	if call.StaticCallee != nil {
+		pkg, name = call.StaticCallee.PkgPath, call.StaticCallee.Name
+	} else if call.StaticExt != nil {
+		pkg, name = call.StaticExt.PkgPath, call.StaticExt.Name
+	}
+	if pkg != "unicode/utf8" || (name != "DecodeRuneInString" && name != "DecodeRune" && name != "decodeRuneInStringSlow" && name != "decodeRuneSlow") {
+		return 0, 0, false
+	}
+	arg := fn.Value(call.Args[0])
+	if arg == nil || arg.Def == nil || arg.Def.Operation != mir.OpSlice || len(arg.Def.Args) < 3 {
+		return 0, 0, false
+	}
+	baseID, loID, hiID := arg.Def.Args[0], arg.Def.Args[1], arg.Def.Args[2]
+	if loID != targetPhi || hiID != mir.NoValue {
+		return 0, 0, false
+	}
+	if guardTerm == nil || guardTerm.Operation != mir.OpIf || len(guardTerm.Args) != 1 {
+		return 0, 0, false
+	}
+	cond := fn.Value(guardTerm.Args[0])
+	if cond == nil || cond.Def == nil || cond.Def.Operation != mir.OpBinOp || len(cond.Def.Args) != 2 {
+		return 0, 0, false
+	}
+	isLenOfBase := func(lenID mir.ValueID) bool {
+		lv := fn.Value(lenID)
+		if lv != nil && lv.Def != nil && lv.Def.Operation == mir.OpCall && lv.Def.Call != nil &&
+			lv.Def.Call.Builtin == "len" && len(lv.Def.Call.Args) == 1 && lv.Def.Call.Args[0] == baseID {
+			return true
+		}
+		if bv := fn.Value(baseID); bv != nil && bv.Kind == mir.ValConst && bv.Const != nil && bv.Const.Kind() == constant.String {
+			if c, ok := mir.ConstantInt64(fn, lenID); ok && c == int64(len(constant.StringVal(bv.Const))) {
+				return true
+			}
+		}
+		return false
+	}
+	if (cond.Def.Token == token.LSS && cond.Def.Args[0] == targetPhi && isLenOfBase(cond.Def.Args[1])) ||
+		(cond.Def.Token == token.GTR && cond.Def.Args[1] == targetPhi && isLenOfBase(cond.Def.Args[0])) {
+		return 1, 4, true
+	}
+	return 0, 0, false
 }
 
 func checkedAdd64(a, b int64) (int64, bool) {
@@ -1410,6 +1514,24 @@ func proveShrinkingSequenceLoop(
 		}
 		if allShrink {
 			nl.Proven = true
+			if initID, ok := singlePreheaderValueIR(seqPhi, nl.BodyBlocks); ok {
+				if initLen, ok := staticSeqLenUpperBoundIR(fn, initID, make(map[mir.ValueID]bool), 0); ok && initLen >= 0 && initLen <= math.MaxInt32 {
+					nl.Plan.HasStaticMaximum = true
+					nl.Plan.MaximumIterations = int(initLen)
+				} else if analysis != nil {
+					if iv := fn.Value(initID); iv != nil {
+						if isStringType(iv.Type) {
+							if n, ok := boundedStringLengthIR(iv, analysis, make(map[*ValueIR]bool)); ok && n >= 0 && n <= math.MaxInt32 {
+								nl.Plan.HasStaticMaximum = true
+								nl.Plan.MaximumIterations = int(n)
+							}
+						} else if n, ok := boundedSliceLengthIR(iv, analysis, make(map[*ValueIR]bool)); ok && n >= 0 && n <= math.MaxInt32 {
+							nl.Plan.HasStaticMaximum = true
+							nl.Plan.MaximumIterations = int(n)
+						}
+					}
+				}
+			}
 			return true
 		}
 	}
@@ -1512,6 +1634,9 @@ func isShrinkingSliceStep(
 			if ok && loMin >= 1 {
 				return true
 			}
+			if isPositiveStepValue(fn, lowID, seqID, 0) {
+				return true
+			}
 		}
 		// Check high = len(seq) - k (k >= 1).
 		if len(inst.Args) >= 3 && inst.Args[2] != mir.NoValue {
@@ -1520,6 +1645,45 @@ func isShrinkingSliceStep(
 			}
 		}
 	default:
+	}
+	return false
+}
+
+func isPositiveStepValue(fn *mir.Func, id, seqID mir.ValueID, depth int) bool {
+	if depth > 6 {
+		return false
+	}
+	if c, ok := mir.ConstantInt64(fn, id); ok {
+		return c >= 1
+	}
+	v := fn.Value(id)
+	if v == nil || v.Def == nil {
+		return false
+	}
+	switch v.Def.Operation {
+	case mir.OpPhi:
+		if len(v.Def.PhiEdges) == 0 {
+			return false
+		}
+		for _, e := range v.Def.PhiEdges {
+			if !isPositiveStepValue(fn, e.Value, seqID, depth+1) {
+				return false
+			}
+		}
+		return true
+	case mir.OpExtract:
+		if v.Def.FieldIdx == 1 && len(v.Def.Args) == 1 {
+			callVal := fn.Value(v.Def.Args[0])
+			if callVal != nil && callVal.Def != nil && callVal.Def.Operation == mir.OpCall && callVal.Def.Call != nil && len(callVal.Def.Call.Args) == 1 && callVal.Def.Call.Args[0] == seqID {
+				var pkg, name string
+				if callVal.Def.Call.StaticCallee != nil {
+					pkg, name = callVal.Def.Call.StaticCallee.PkgPath, callVal.Def.Call.StaticCallee.Name
+				} else if callVal.Def.Call.StaticExt != nil {
+					pkg, name = callVal.Def.Call.StaticExt.PkgPath, callVal.Def.Call.StaticExt.Name
+				}
+				return pkg == "unicode/utf8" && (name == "DecodeRuneInString" || name == "DecodeRune")
+			}
+		}
 	}
 	return false
 }
@@ -2197,7 +2361,7 @@ func loopValueRange(
 				if val.Def.Call != nil {
 					switch val.Def.Call.Builtin {
 					case "len", "cap":
-						tighten(0, math.MaxInt64)
+						tighten(0, math.MaxInt32)
 					case "max":
 						for _, arg := range val.Def.Call.Args {
 							if c, cOK := constantInt64OrArrayLen(function, arg); cOK {

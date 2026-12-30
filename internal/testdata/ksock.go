@@ -5,6 +5,7 @@ package fixtures
 
 import (
 	"encoding/binary"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -26,18 +27,22 @@ type KsockPorts struct {
 	LSM2   uint16
 	Pin    uint16
 	Global uint16
-	Defer  uint16
-	Swap   uint16
+	Defer    uint16
+	Swap     uint16
+	SlogJSON uint16
+	SlogText uint16
 }
 
 var (
-	KsockCfg       = KsockPorts{LSM1: 9000, LSM2: 9001}
-	KsockUDP4Sock  atomic.Pointer[net.UDPConn]
-	KptrSwapSock   atomic.Pointer[net.UDPConn]
-	KsockLSMSock   atomic.Pointer[net.UDPConn]
-	KsockPinSock   atomic.Pointer[net.UDPConn]
-	KptrGlobalSock atomic.Pointer[net.UDPConn]
-	KptrDeferSock  atomic.Pointer[net.UDPConn]
+	KsockCfg          = KsockPorts{LSM1: 9000, LSM2: 9001}
+	KsockUDP4Sock     atomic.Pointer[net.UDPConn]
+	KptrSwapSock      atomic.Pointer[net.UDPConn]
+	KsockLSMSock      atomic.Pointer[net.UDPConn]
+	KsockPinSock      atomic.Pointer[net.UDPConn]
+	KptrGlobalSock    atomic.Pointer[net.UDPConn]
+	KptrDeferSock     atomic.Pointer[net.UDPConn]
+	KsockSlogJSONSock atomic.Pointer[net.UDPConn]
+	KsockSlogTextSock atomic.Pointer[net.UDPConn]
 )
 
 func KsockSendEmpty(_ *ruraq.Syscall) error {
@@ -246,6 +251,56 @@ func KptrDeferEarlyReturnAndLIFO(_ *ruraq.Syscall) error {
 	var buf [4]byte
 	buf[0] = 0xab
 	if _, err := s2.Write(buf[:]); err != nil {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func KsockSlogJSONSetup(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.SlogJSON)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KsockSlogJSONSock.Store(s)
+	return nil
+}
+
+func KsockSlogJSONExport(_ *ruraq.Syscall) error {
+	sock := KsockSlogJSONSock.Load()
+	if sock == nil {
+		return syscall.ENOENT
+	}
+	h := slog.NewJSONHandler(sock, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelWarn, "bind", 0)
+	err := h.Handle(nil, r)
+	sock.Close()
+	if err != nil {
+		return syscall.EIO
+	}
+	return nil
+}
+
+func KsockSlogTextSetup(_ *ruraq.Syscall) error {
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), KsockCfg.SlogText)
+	s, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return syscall.EIO
+	}
+	KsockSlogTextSock.Store(s)
+	return nil
+}
+
+func KsockSlogTextExport(_ *ruraq.Syscall) error {
+	sock := KsockSlogTextSock.Load()
+	if sock == nil {
+		return syscall.ENOENT
+	}
+	h := slog.NewTextHandler(sock, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "event", 0)
+	err := h.Handle(nil, r)
+	sock.Close()
+	if err != nil {
 		return syscall.EIO
 	}
 	return nil

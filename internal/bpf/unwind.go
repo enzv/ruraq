@@ -157,6 +157,7 @@ func (b *backend) reserveIterNumSlots() error {
 	b.iterNumScopes = make(map[*BlockIR]*iterNumScope, len(loops))
 	b.activeIterSlots = make([]*iterNumScope, 0, len(loops))
 	b.iterNumSkipSteps = make(map[*InstructionIR]bool, len(loops))
+	var sharedIterSlots []int16
 	for i, loop := range loops {
 		if loop.UseBPFLoop {
 			var liveIns []ValueID
@@ -223,10 +224,20 @@ func (b *backend) reserveIterNumSlots() error {
 			}
 			continue
 		}
-		slotOff, err := b.allocateAligned(8, 8)
-		if err != nil {
-			return wrapSourceError(b.fset, loop.Header.Instructions[0].Position, err)
+		depth := 0
+		for j, other := range loops {
+			if j != i && !other.UseBPFLoop && other.BodyBlocks[loop.Header] {
+				depth++
+			}
 		}
+		for len(sharedIterSlots) <= depth {
+			off, err := b.allocateAligned(8, 8)
+			if err != nil {
+				return wrapSourceError(b.fset, loop.Header.Instructions[0].Position, err)
+			}
+			sharedIterSlots = append(sharedIterSlots, off)
+		}
+		slotOff := sharedIterSlots[depth]
 		scope := &iterNumScope{loop: loop, slotOff: slotOff}
 		b.iterNumScopes[loop.Header] = scope
 		b.activeIterSlots = append(b.activeIterSlots, scope)
@@ -3826,7 +3837,7 @@ func (b *backend) lowerRingSend(sel *InstructionIR, r mapResource) error {
 		return FormatError("ring buffer has no single select communication state")
 	}
 	if plan := b.ringSends[sel]; plan != nil {
-		if err := b.emitRingFields(plan, int(r.ValueSize)); err != nil {
+		if err := b.emitRingFields(plan, r.ValueSize); err != nil {
 			return err
 		}
 	} else {

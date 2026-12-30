@@ -273,10 +273,47 @@ func GlobalDataSymbolName(v *types.Var, rootPkg string) string {
 
 func ReferencedPackageGlobalsIR(m *mir.Module) map[*mir.Global]bool {
 	used := map[*mir.Global]bool{}
-	if m != nil {
-		for _, g := range m.Globals {
-			if g != nil {
-				used[g] = true
+	if m == nil {
+		return used
+	}
+	mark := func(fn *mir.Func, id mir.ValueID) {
+		if id == mir.NoValue {
+			return
+		}
+		if v := fn.Value(id); v != nil && v.Kind == mir.ValGlobal && v.Global != nil {
+			used[v.Global] = true
+		}
+	}
+	for _, fn := range m.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst == nil {
+					continue
+				}
+				for _, argID := range inst.Args {
+					mark(fn, argID)
+				}
+				if inst.Call != nil {
+					mark(fn, inst.Call.Value)
+					for _, argID := range inst.Call.Args {
+						mark(fn, argID)
+					}
+				}
+				for _, edge := range inst.PhiEdges {
+					mark(fn, edge.Value)
+				}
+				if inst.Select != nil {
+					for _, st := range inst.Select.States {
+						mark(fn, st.Chan)
+						mark(fn, st.Send)
+					}
+				}
 			}
 		}
 	}

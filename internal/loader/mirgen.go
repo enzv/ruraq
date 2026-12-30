@@ -397,6 +397,9 @@ func (builder *ModuleIRBuilder) translateSSABlock(function *mir.Func, sourceBloc
 		if _, debug := instruction.(*ssa.DebugRef); debug {
 			continue
 		}
+		if call, ok := instruction.(ssa.CallInstruction); ok && builder.planning != nil && builder.planning.poolPuts[call.Common()] {
+			continue
+		}
 		translated, err := translateSSAInstruction(builder, function, instruction, block, bySourceBlock, valueFor)
 		if err != nil {
 			return err
@@ -469,6 +472,9 @@ func buildFunctionIR(builder *ModuleIRBuilder, function *mir.Func, skipMemoryRef
 	for _, sourceBlock := range blocks {
 		for _, instruction := range sourceBlock.Instrs {
 			if _, debug := instruction.(*ssa.DebugRef); debug {
+				continue
+			}
+			if call, ok := instruction.(ssa.CallInstruction); ok && builder.planning != nil && builder.planning.poolPuts[call.Common()] {
 				continue
 			}
 			if value, ok := instruction.(ssa.Value); ok {
@@ -845,6 +851,9 @@ func translateSSAInstruction(builder *ModuleIRBuilder, function *mir.Func, instr
 		if result.Call, err = translateCallCommon(builder, function, in.Common(), valueFor); err != nil {
 			return nil, err
 		}
+		if builder.planning != nil && builder.planning.poolFactories[in.Common()] != nil {
+			result.Args = []mir.ValueID{result.Call.Value}
+		}
 		if _, isCall := in.(*ssa.Call); isCall && result.Call != nil && result.Call.StaticExt != nil &&
 			result.Call.StaticExt.PkgPath == "internal/bytealg" &&
 			result.Call.StaticExt.Name == "MakeNoZero" && len(result.Call.Args) == 1 {
@@ -892,6 +901,13 @@ func staticCallTarget(call *ssa.CallCommon) *ssa.Function {
 func translateCallCommon(builder *ModuleIRBuilder, caller *mir.Func, common *ssa.CallCommon, valueFor func(ssa.Value) (mir.ValueID, error)) (*mir.CallCommon, error) {
 	if common == nil {
 		return nil, nil
+	}
+	if builder.planning != nil {
+		if factory := builder.planning.poolFactories[common]; factory != nil {
+			copy := *common
+			copy.Value, copy.Args = factory, nil
+			common = &copy
+		}
 	}
 	valueID, err := valueFor(common.Value)
 	if err != nil {
@@ -957,6 +973,15 @@ func addIRCallEdges(builder *ModuleIRBuilder, caller *mir.Func, instruction ssa.
 	common, kind, call := InstructionCall(instruction)
 	if common == nil {
 		return nil
+	}
+	if builder.planning != nil {
+		if builder.planning.poolPuts[common] {
+			return nil
+		}
+		if factory := builder.planning.poolFactories[common]; factory != nil {
+			_, err := appendIRCallEdge(builder, caller, instruction, kind, factory, nil, nil)
+			return err
+		}
 	}
 	arguments := append([]ssa.Value(nil), common.Args...)
 	if kind == mir.CallAsynchronous {
@@ -2445,6 +2470,9 @@ func desugarDefersAndRecoverIR(module *mir.Module, builder *ModuleIRBuilder, ski
 }
 
 func lowerDefersInFunc(module *mir.Module, builder *ModuleIRBuilder, function *mir.Func, inlined map[*mir.Func]bool, skipMemoryRefs, standalone bool) error {
+	if !standalone && lowerDominatingDefers(module, function, skipMemoryRefs) {
+		return nil
+	}
 	var defers, runDefers, panics, directRecovers []*mir.Inst
 	for _, block := range function.Blocks {
 		for _, inst := range block.Instructions {
@@ -2779,6 +2807,86 @@ func lowerDefersInFunc(module *mir.Module, builder *ModuleIRBuilder, function *m
 	}
 	finalizeFuncIR(module, function, skipMemoryRefs)
 	return nil
+}
+
+// lowerDominatingDefers exposes unconditional void cleanups to specialization.
+// Their caller graph must remain panic-free; semantic validation checks this
+// obligation after pruning, in addition to proving every memory access safe.
+func lowerDominatingDefers(module *mir.Module, fn *mir.Func, skipMemoryRefs bool) bool {
+	var defers, exits []*mir.Inst
+	for _, block := range fn.Blocks {
+		for _, in := range block.Instructions {
+			switch in.Operation {
+			case mir.OpPanic:
+				return false
+			case mir.OpDefer:
+				if in.Call == nil || in.Call.IsInvoke || in.Call.Builtin != "" {
+					return false
+				}
+				value := fn.Value(in.Call.Value)
+				if value == nil || value.Kind != mir.ValFunc || in.Call.Signature() == nil || in.Call.Signature().Results().Len() != 0 {
+					return false
+				}
+				if in.Call.StaticCallee != nil && funcHasInst(in.Call.StaticCallee, isRecoverBuiltinCall) {
+					return false
+				}
+				defers = append(defers, in)
+			case mir.OpRunDefers:
+				exits = append(exits, in)
+			}
+		}
+	}
+	if len(defers) == 0 || len(exits) == 0 {
+		return false
+	}
+	for _, deferred := range defers {
+		for _, block := range fn.Blocks {
+			for _, succ := range block.Successors {
+				if succ.Dominates(block) && succ.Dominates(deferred.Block) && deferred.Block.Dominates(block) {
+					return false
+				}
+			}
+		}
+		for _, exit := range exits {
+			if !deferred.Block.Dominates(exit.Block) || deferred.Block == exit.Block && slices.Index(exit.Block.Instructions, deferred) >= slices.Index(exit.Block.Instructions, exit) {
+				return false
+			}
+		}
+	}
+	removed := make(map[*mir.Inst]bool)
+	for _, deferred := range defers {
+		removed[deferred] = true
+	}
+	for _, block := range fn.Blocks {
+		var instructions []*mir.Inst
+		for _, in := range block.Instructions {
+			if removed[in] {
+				continue
+			}
+			if in.Operation != mir.OpRunDefers {
+				instructions = append(instructions, in)
+				continue
+			}
+			for _, deferred := range slices.Backward(defers) {
+				call := *deferred.Call
+				cleanup := &mir.Inst{Operation: mir.OpCall, Call: &call, Args: slices.Clone(deferred.Args), Position: deferred.Position, Block: block}
+				instructions = append(instructions, cleanup)
+				for _, edge := range slices.Clone(fn.Calls) {
+					if edge.CallSite == deferred {
+						copy := *edge
+						copy.CallSite, copy.Kind = cleanup, mir.CallDirect
+						fn.Calls = append(fn.Calls, &copy)
+						module.CallEdges = append(module.CallEdges, &copy)
+					}
+				}
+			}
+		}
+		block.Instructions = instructions
+	}
+	mir.RemoveCallEdgesForSites(module, fn, removed)
+	fn.NoPanicDefer = true
+	finalizeFuncIR(module, fn, skipMemoryRefs)
+	return true
 }
 
 func yieldStopError(function *mir.Func, pos token.Pos) error {

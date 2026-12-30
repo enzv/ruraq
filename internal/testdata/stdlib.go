@@ -38,6 +38,197 @@ import (
 	"weak"
 )
 
+type packetBufWriter struct {
+	buf *[136]byte
+	n   int
+}
+
+func (w *packetBufWriter) Write(p []byte) (int, error) {
+	n := 0
+	for i := 0; i < len(p); i++ {
+		idx := w.n
+		if idx < 0 || idx >= len(w.buf) {
+			break
+		}
+		w.buf[idx] = p[i]
+		w.n = idx + 1
+		n++
+	}
+	return n, nil
+}
+
+func StdlibSlogJSONEmpty(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "event", 0)
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogTextEmpty(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewTextHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelWarn, "event", 0)
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogJSONUint(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "req", 0)
+	r.AddAttrs(slog.Uint64("uid", uint64(pkt[1])))
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogJSONBool(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "req", 0)
+	r.AddAttrs(slog.Bool("ok", pkt[2] != 0))
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogJSONStrings(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "req", 0)
+	r.AddAttrs(
+		slog.Duration("lat", time.Duration(pkt[3])*time.Millisecond),
+		slog.String("msg2", "a\"b\ncé"),
+	)
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogTextBool(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewTextHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelWarn, "req", 0)
+	r.AddAttrs(slog.Bool("ok", pkt[2] != 0))
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogTextQuoted(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	handler := slog.NewTextHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelWarn, "req", 0)
+	r.AddAttrs(
+		slog.String("msg2", "a b=c"),
+	)
+	if err := handler.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogJSONLevelFilter(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	h := slog.NewJSONHandler(&w, &slog.HandlerOptions{Level: slog.LevelError})
+	if h.Enabled(nil, slog.LevelInfo) {
+		r := slog.NewRecord(time.Time{}, slog.LevelInfo, "skip", 0)
+		if err := h.Handle(nil, r); err != nil {
+			return ruraq.Drop
+		}
+	}
+	if h.Enabled(nil, slog.LevelError) {
+		r := slog.NewRecord(time.Time{}, slog.LevelError, "keep", 0)
+		r.AddAttrs(slog.Int("code", int(pkt[0])))
+		if err := h.Handle(nil, r); err != nil {
+			return ruraq.Drop
+		}
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
+func StdlibSlogTextLevelFilter(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	h := slog.NewTextHandler(&w, &slog.HandlerOptions{Level: slog.LevelWarn})
+	if h.Enabled(nil, slog.LevelDebug) {
+		r := slog.NewRecord(time.Time{}, slog.LevelDebug, "skip", 0)
+		if err := h.Handle(nil, r); err != nil {
+			return ruraq.Drop
+		}
+	}
+	if h.Enabled(nil, slog.LevelWarn) {
+		r := slog.NewRecord(time.Time{}, slog.LevelWarn, "keep", 0)
+		r.AddAttrs(slog.Int("code", int(pkt[0])))
+		if err := h.Handle(nil, r); err != nil {
+			return ruraq.Drop
+		}
+	}
+	copy(pkt[:128], out[:128])
+	return ruraq.Pass
+}
+
 func StdlibBytesEqual(ctx *ruraq.XDP) ruraq.Verdict {
 	pkt := ctx.Bytes()
 	if len(pkt) < 8 {
@@ -241,6 +432,58 @@ func StdlibSlogBadLogger(_ *ruraq.XDP) ruraq.Verdict {
 
 func StdlibSlogBadSetDefault(_ *ruraq.XDP) ruraq.Verdict {
 	slog.SetDefault(nil)
+	return ruraq.Pass
+}
+
+func StdlibSlogUnsuppressedTime(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	h := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Now(), slog.LevelInfo, "event", 0)
+	if err := h.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+type stdlibSlogUnsupportedStruct struct {
+	A int
+	B string
+}
+
+func StdlibSlogAnyUnsupportedStruct(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	h := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "event", 0)
+	r.AddAttrs(slog.Any("obj", stdlibSlogUnsupportedStruct{A: int(pkt[0]), B: "x"}))
+	if err := h.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
+	return ruraq.Pass
+}
+
+func StdlibSlogUnboundedString(ctx *ruraq.XDP) ruraq.Verdict {
+	pkt := ctx.Bytes()
+	if len(pkt) < 128 {
+		return ruraq.Drop
+	}
+	var out [136]byte
+	w := packetBufWriter{buf: &out}
+	h := slog.NewJSONHandler(&w, nil)
+	r := slog.NewRecord(time.Time{}, slog.LevelInfo, "event", 0)
+	r.AddAttrs(slog.String("huge", stdlibSlogPayload1024))
+	if err := h.Handle(nil, r); err != nil {
+		return ruraq.Drop
+	}
 	return ruraq.Pass
 }
 

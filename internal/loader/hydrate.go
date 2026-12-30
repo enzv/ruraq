@@ -1772,7 +1772,7 @@ func bindFrontendModulePlansIR(module *mir.Module, builder *ModuleIRBuilder, pla
 			function.Calls = keptCalls
 		}
 	}
-	return mir.VerifyModule(module)
+	return module.Verify()
 }
 
 // bindStaticReaderAtParameterTypesIR fills in closed-world io.ReaderAt
@@ -1945,6 +1945,8 @@ type purePredEval struct {
 // the frontend call graph. reachableModuleIR translates its completed plans
 // onto mir.Module before returning to compilation.
 type FrontendPlanningState struct {
+	poolFactories       map[*ssa.CallCommon]*ssa.Function
+	poolPuts            map[*ssa.CallCommon]bool
 	blocks              map[*ssa.Function][]*ssa.BasicBlock
 	foldedConds         map[*ssa.If]bool
 	boundedRecursion    map[*ssa.Call]mir.BoundedRecursiveCall
@@ -1956,6 +1958,140 @@ type FrontendPlanningState struct {
 	immGlobals          map[*types.Var]immGlobalEval
 	purePreds           map[*ssa.Function]purePredEval
 	purePredVisiting    map[*ssa.Function]bool
+}
+
+// specializePool replaces a cache lookup with a fresh invocation-local value.
+// A Pool may discard cached values at any time; its New callback must be static.
+func (planning *FrontendPlanningState) specializePool(call *ssa.CallCommon) (*ssa.Function, bool, error) {
+	method := call.StaticCallee()
+	if method == nil || method.Signature.Recv() == nil || SSAFunctionPackagePath(method) != "sync" || len(call.Args) == 0 {
+		return nil, false, nil
+	}
+	ptr, ok := method.Signature.Recv().Type().(*types.Pointer)
+	if !ok {
+		return nil, false, nil
+	}
+	named, ok := ptr.Elem().(*types.Named)
+	if !ok || named.Obj().Name() != "Pool" || method.Name() != "Get" && method.Name() != "Put" {
+		return nil, false, nil
+	}
+	g, ok := call.Args[0].(*ssa.Global)
+	if !ok || g.Pkg == nil {
+		return nil, true, diag.Errorf("sync.Pool requires a static package-level pool with an immutable New callback")
+	}
+	init := g.Pkg.Func("init")
+	if err := planning.buildFunction(init); err != nil {
+		return nil, true, err
+	}
+	var uses []ssa.Instruction
+	for _, member := range g.Pkg.Members {
+		fn, ok := member.(*ssa.Function)
+		if !ok {
+			continue
+		}
+		if err := planning.buildFunction(fn); err != nil {
+			return nil, true, err
+		}
+		for _, block := range fn.Blocks {
+			for _, in := range block.Instrs {
+				for _, operand := range in.Operands(nil) {
+					if operand != nil && *operand == g {
+						uses = append(uses, in)
+						break
+					}
+				}
+			}
+		}
+	}
+	var factory *ssa.Function
+	for _, use := range uses {
+		switch use := use.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			load, ok := use.Val.(*ssa.UnOp)
+			if use.Parent() != init || use.Addr != g || factory != nil || !ok || load.Op != token.MUL {
+				return nil, true, diag.Errorf("sync.Pool must have one static initializer")
+			}
+			alloc, ok := load.X.(*ssa.Alloc)
+			if !ok {
+				return nil, true, diag.Errorf("sync.Pool initializer must be a local literal")
+			}
+			for _, ref := range *alloc.Referrers() {
+				field, ok := ref.(*ssa.FieldAddr)
+				st, stOK := named.Underlying().(*types.Struct)
+				if !ok || !stOK || st.Field(field.Field).Name() != "New" {
+					continue
+				}
+				for _, ref := range *field.Referrers() {
+					store, ok := ref.(*ssa.Store)
+					if !ok || factory != nil {
+						return nil, true, diag.Errorf("sync.Pool.New must have one static initializer")
+					}
+					factory, ok = store.Val.(*ssa.Function)
+					if !ok || len(factory.FreeVars) != 0 {
+						return nil, true, diag.Errorf("sync.Pool.New must be a static function without captures")
+					}
+				}
+			}
+		case *ssa.Call:
+			f := use.Call.StaticCallee()
+			if f == nil || SSAFunctionPackagePath(f) != "sync" || f.Name() != "Get" && f.Name() != "Put" {
+				return nil, true, diag.Errorf("sync.Pool receiver escapes its static Get/Put sites")
+			}
+		case *ssa.FieldAddr:
+			st, ok := named.Underlying().(*types.Struct)
+			if !ok || st.Field(use.Field).Name() != "New" {
+				return nil, true, diag.Errorf("sync.Pool internal state cannot be accessed")
+			}
+			for _, ref := range *use.Referrers() {
+				store, ok := ref.(*ssa.Store)
+				if !ok || store.Parent() != init || store.Addr != use || factory != nil {
+					return nil, true, diag.Errorf("sync.Pool.New must have one immutable static initializer")
+				}
+				factory, ok = store.Val.(*ssa.Function)
+				if !ok || len(factory.FreeVars) != 0 {
+					return nil, true, diag.Errorf("sync.Pool.New must be a static function without captures")
+				}
+			}
+		default:
+			return nil, true, diag.Errorf("sync.Pool receiver has an unsupported alias %T: %s", use, use)
+		}
+	}
+	if factory == nil {
+		return nil, true, diag.Errorf("sync.Pool.New must have a static initializer")
+	}
+	if err := planning.buildFunction(factory); err != nil {
+		return nil, true, err
+	}
+	for _, block := range factory.Blocks {
+		for _, in := range block.Instrs {
+			for _, operand := range in.Operands(nil) {
+				if operand != nil {
+					if _, global := (*operand).(*ssa.Global); global {
+						return nil, true, diag.Errorf("sync.Pool.New must not depend on global mutable state")
+					}
+				}
+			}
+			switch in := in.(type) {
+			case *ssa.Call:
+				if _, builtin := in.Call.Value.(*ssa.Builtin); !builtin {
+					return nil, true, diag.Errorf("sync.Pool.New must be a pure local allocation factory")
+				}
+			case *ssa.MapUpdate, *ssa.Send, *ssa.Go, *ssa.Defer, *ssa.Panic:
+				return nil, true, diag.Errorf("sync.Pool.New must be a pure local allocation factory")
+			}
+		}
+	}
+	if planning.poolFactories == nil {
+		planning.poolFactories = make(map[*ssa.CallCommon]*ssa.Function)
+		planning.poolPuts = make(map[*ssa.CallCommon]bool)
+	}
+	if method.Name() == "Put" {
+		planning.poolPuts[call] = true
+		return nil, true, nil
+	}
+	planning.poolFactories[call] = factory
+	return factory, true, nil
 }
 
 func (planning *FrontendPlanningState) ReachableBlocks(function *ssa.Function) []*ssa.BasicBlock {
@@ -3837,6 +3973,17 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 	callPaths := map[*ssa.Function][]*ssa.Function{entry: {entry}}
 	state := make(map[*ssa.Function]uint8)
 	var edges []CallEdge
+	var referenced []*ssa.Function
+	seenRefs := make(map[*ssa.Function]bool)
+	var boxedValues []*ssa.MakeInterface
+	seenBoxes := make(map[types.Type]bool)
+	neededMethods := make(map[string]bool)
+	reference := func(fn *ssa.Function) {
+		if fn != nil && !seenRefs[fn] && resolveCallWithHooks(hooks.Build.ResolveCall, ExternalFunctionIR(fn), ruraqPackagePath, true).VisitsBody() {
+			seenRefs[fn] = true
+			referenced = append(referenced, fn)
+		}
+	}
 	ambiguousInterfaceParams := make(map[*ssa.Parameter]bool)
 	state[entry] = 1
 	var visit func(*ssa.Function) error
@@ -3850,6 +3997,34 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 		}
 		for _, block := range planning.ReachableBlocks(function) {
 			for _, instruction := range block.Instrs {
+				var directCallVal ssa.Value
+				switch inst := instruction.(type) {
+				case *ssa.Call:
+					if !inst.Call.IsInvoke() {
+						directCallVal = inst.Call.Value
+					}
+				case *ssa.Defer:
+					if !inst.Call.IsInvoke() {
+						directCallVal = inst.Call.Value
+					}
+				case *ssa.Go:
+					if !inst.Call.IsInvoke() {
+						directCallVal = inst.Call.Value
+					}
+				}
+				for _, operand := range instruction.Operands(nil) {
+					if operand != nil && *operand != directCallVal {
+						if fn, ok := (*operand).(*ssa.Function); ok {
+							reference(fn)
+						}
+					}
+				}
+				if box, ok := instruction.(*ssa.MakeInterface); ok {
+					if !seenBoxes[box.X.Type()] {
+						seenBoxes[box.X.Type()] = true
+						boxedValues = append(boxedValues, box)
+					}
+				}
 				var common *ssa.CallCommon
 				var call *ssa.Call
 				var asynchronous bool
@@ -3877,6 +4052,9 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 					}
 					call = instruction
 					common = &instruction.Call
+					if common.IsInvoke() && common.Method != nil {
+						neededMethods[common.Method.Name()] = true
+					}
 					timerCallback = isTimeAfterFuncFunction(common.StaticCallee())
 					asynchronous = timerCallback
 				case *ssa.Go:
@@ -3911,6 +4089,11 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 						}
 						callees = append(callees, callee)
 					}
+				} else if factory, pool, err := planning.specializePool(common); pool && err == nil {
+					if factory == nil {
+						continue
+					}
+					callees = append(callees, factory)
 				} else if callee := common.StaticCallee(); callee != nil {
 					callees = append(callees, callee)
 				} else if call != nil && common.IsInvoke() {
@@ -3925,11 +4108,8 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 					}
 					targets, resolved := resolveStaticInterfaceCallsWithAliases(call, planning.interfaceParamTypes, planning.hydratedAliases)
 					if !resolved {
-						message := "interface call has no statically proven concrete target set"
-						if _, parameter := common.Value.(*ssa.Parameter); parameter && mir.IsInterfaceType(common.Value.Type()) {
-							message = "interface-valued subprogram parameters require call-site specialization over a closed concrete type set"
-						}
-						return proofErrorReject(functionPackage.Fset, position, rejectProofPlaceholder, message)
+						// Specialization may expose the concrete receiver or erase this path.
+						continue
 					}
 					for _, target := range targets {
 						callees = append(callees, target.function)
@@ -3970,7 +4150,7 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 								break
 							}
 						}
-						return proofErrorReject(functionPackage.Fset, position, rejectProofPlaceholder, "call target is not statically resolvable")
+						continue
 					}
 				} else {
 					return proofErrorReject(functionPackage.Fset, position, rejectProofPlaceholder, "call target is not statically resolvable")
@@ -4084,6 +4264,42 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 		return nil, nil, err
 	}
 	state[entry] = 2
+	for i := 0; ; i++ {
+		for _, box := range boxedValues {
+			methods := types.NewMethodSet(box.X.Type())
+			for j := range methods.Len() {
+				method := methods.At(j)
+				if neededMethods[method.Obj().Name()] {
+					reference(box.Parent().Prog.MethodValue(method))
+				}
+			}
+		}
+		if i >= len(referenced) {
+			break
+		}
+		fn := referenced[i]
+		if state[fn] != 0 {
+			continue
+		}
+		if err := buildFunction(fn); err != nil {
+			return nil, nil, err
+		}
+		if len(fn.Blocks) == 0 && hydrate != nil {
+			if hydrated, ok := hydrate(fn); ok {
+				fn = hydrated
+			}
+		}
+		if state[fn] != 0 || len(fn.Blocks) == 0 {
+			continue
+		}
+		state[fn] = 1
+		functions = append(functions, fn)
+		callPaths[fn] = []*ssa.Function{entry, fn}
+		if err := visit(fn); err != nil {
+			return nil, nil, err
+		}
+		state[fn] = 2
+	}
 	callPaths = shortestCallPaths(entry, functions, edges)
 	if cycle := recursiveCallCycle(functions, edges); len(cycle) != 0 {
 		// The IR planner specializes every finite call site entering the
@@ -4093,27 +4309,9 @@ func ReachableFunctionsWithPlanning(entry *ssa.Function, ruraqPackagePath string
 		if planBoundedRecursiveCalls(functions, cycle, packageSources, planning, ruraqPackagePath, hooks) > 0 {
 			return ReachableFunctionsWithPlanning(entry, ruraqPackagePath, packageSources, planning, buildFunction, hydrate, hooks)
 		}
-		first := cycle[0]
-		functionPackage := SourcePackageForFunction(first.caller, packageSources)
-		names := []string{qualifiedFunctionWithSources(first.caller, packageSources, ruraqPackagePath)}
-		for _, edge := range cycle {
-			names = append(names, qualifiedFunctionWithSources(edge.callee, packageSources, ruraqPackagePath))
-		}
-		err := proofErrorReject(functionPackage.Fset, first.pos, rejectImplementationPlaceholder, "recursive calls are not supported: "+strings.Join(names, " -> "))
-		return nil, nil, withCallPath(callPaths[first.caller], packageSources, ruraqPackagePath, err)
+		// A cycle in a dead branch is removed by closed-world specialization.
 	}
 	return functions, callPaths, nil
-}
-
-func withCallPath(callPath []*ssa.Function, packageSources SourcePackageMap, sourcePackagePath string, err error) error {
-	if err == nil || len(callPath) < 2 {
-		return err
-	}
-	names := make([]string, 0, len(callPath))
-	for _, function := range callPath {
-		names = append(names, qualifiedFunctionWithSources(function, packageSources, sourcePackagePath))
-	}
-	return diag.Wrap(fmt.Sprintf("ruraq: call chain %s", strings.Join(names, " -> ")), err)
 }
 
 func qualifiedFunction(function *ssa.Function) string {

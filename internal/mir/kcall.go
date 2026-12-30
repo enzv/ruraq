@@ -3290,13 +3290,7 @@ func buildOpSpecTable() []OpSpec {
 			Args:     [5]ArgKind{ArgPtr},
 			Ret:      RetPtr,
 		},
-		{
-			GoSym:    "log/slog.New",
-			Category: EnvZero,
-			Flags:    Pure,
-			Args:     [5]ArgKind{ArgPtr},
-			Ret:      RetPtr,
-		},
+
 		{
 			GoSym:    "runtime/secret.Enabled",
 			Category: EnvZero,

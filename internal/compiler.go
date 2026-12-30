@@ -934,16 +934,8 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err := inferXDPFragmentContract(&contract, moduleIR, pkg.Fset, selected.Pos()); err != nil {
 		return nil, err
 	}
-	regionEffects, err := ComputeEffectSummaries(moduleIR)
-	if err != nil {
-		return nil, err
-	}
-	escapeSummaries, err := ComputeEscapeSummariesIR(moduleIR)
-	if err != nil {
-		return nil, err
-	}
-	if err := VerifyModuleIR(moduleIR); err != nil {
-		return nil, WrapError("ruraq: verify semantic IR", err)
+	if err := moduleIR.Verify(); err != nil {
+		return nil, WrapError("ruraq: verify structural IR", err)
 	}
 	inlineEntrySet := map[*FunctionIR]bool{moduleIR.Entry: true}
 	for _, fn := range moduleIR.Functions {
@@ -954,30 +946,84 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		}
 	}
 	preInlineStdlib := collectPreInlineStdlib(moduleIR)
-	irMutated := false
-	if loader.FoldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
-		preInlineStdlib["reflect"] = struct{}{}
-		irMutated = true
+	peeledLoops := make(map[*mir.Block]bool)
+	for range 32 {
+		mutated := false
+		if check.FuseFuncReturningProducersIR(moduleIR, true) > 0 {
+			mutated = true
+		}
+		if loader.FoldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
+			preInlineStdlib["reflect"] = struct{}{}
+			mutated = true
+		}
+		if check.RefineInlineSubprogramsIR(moduleIR, inlineEntrySet, pkg.TypesSizes, check.InlineHooks{
+			IsMemoryType:                      bpf.IsMemoryType,
+			IsReadOnlyStructPointerGlobalType: loader.IsReadOnlyStructPointerGlobalType,
+			Target:                            &target,
+		}) > 0 {
+			mutated = true
+		}
+		if loader.FoldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
+			preInlineStdlib["reflect"] = struct{}{}
+			mutated = true
+		}
+		if check.FoldClosedWorldInterfaceOpsIR(moduleIR) > 0 {
+			mutated = true
+		}
+		for _, fn := range moduleIR.Functions {
+			if check.DecomposeMIR(fn) > 0 {
+				mutated = true
+			}
+			if check.RefineFunctionIR(fn, nil) > 0 {
+				mutated = true
+			}
+		}
+		if check.ForwardLocalStructFieldsIR(moduleIR) > 0 {
+			mutated = true
+		}
+		if check.FoldUnsafeRoundTripsIR(moduleIR) > 0 {
+			mutated = true
+		}
+		if check.PruneDeadBranchesIR(moduleIR, inlineEntrySet, nil) > 0 {
+			mutated = true
+		}
+		if check.UnrollSmallConstantLoopsIR(moduleIR, peeledLoops) > 0 {
+			mutated = true
+		}
+		if check.SweepUnreachableFunctionsIR(moduleIR, inlineEntrySet) > 0 {
+			mutated = true
+		}
+		if !mutated {
+			break
+		}
 	}
-	if check.RefineInlineSubprogramsIR(moduleIR, inlineEntrySet, pkg.TypesSizes, check.InlineHooks{
-		IsMemoryType:                      bpf.IsMemoryType,
-		IsReadOnlyStructPointerGlobalType: loader.IsReadOnlyStructPointerGlobalType,
-		Target:                            &target,
-	}) > 0 {
-		irMutated = true
+	moduleIR.Proofs = nil
+	for _, fn := range moduleIR.Functions {
+		if fn == nil {
+			continue
+		}
+		for _, blk := range fn.Blocks {
+			if blk == nil {
+				continue
+			}
+			for _, inst := range blk.Instructions {
+				if inst != nil {
+					inst.Reads = nil
+					inst.Writes = nil
+				}
+			}
+		}
+		mir.PopulateMemoryRefs(moduleIR, fn)
 	}
-	if loader.FoldReflectTypeForIR(moduleIR, pkg.TypesSizes) > 0 {
-		preInlineStdlib["reflect"] = struct{}{}
-		irMutated = true
+	regionEffects, err := ComputeEffectSummaries(moduleIR)
+	if err != nil {
+		return nil, err
 	}
-	if check.FoldClosedWorldInterfaceOpsIR(moduleIR) > 0 {
-		irMutated = true
+	escapeSummaries, err := ComputeEscapeSummariesIR(moduleIR)
+	if err != nil {
+		return nil, err
 	}
-	if check.PruneDeadBranchesIR(moduleIR, inlineEntrySet, nil) > 0 {
-		irMutated = true
-	}
-	if irMutated {
-		moduleIR.Proofs = nil
+	if check.ElideLocalSyncMutexIR(moduleIR) > 0 {
 		for _, fn := range moduleIR.Functions {
 			if fn == nil {
 				continue
@@ -1003,9 +1049,12 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := VerifyModuleIR(moduleIR); err != nil {
-			return nil, WrapError("ruraq: verify inlined semantic IR", err)
-		}
+	}
+	if err := VerifyModuleIR(moduleIR); err != nil {
+		return nil, WrapError("ruraq: verify inlined semantic IR", err)
+	}
+	if err := check.CheckDisallowedStdlibCallsIR(moduleIR); err != nil {
+		return nil, err
 	}
 	if err := check.CheckPostInlineCallDepthIR(moduleIR, maxCallDepth); err != nil {
 		return nil, err
@@ -1140,7 +1189,8 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if check.PruneDeadBranchesIR(moduleIR, inlineEntrySet, globalData) > 0 {
+	rodataUnrolled := check.UnrollRodataStructPtrSliceLoopsIR(moduleIR, globalData)
+	if check.PruneDeadBranchesIR(moduleIR, inlineEntrySet, globalData) > 0 || rodataUnrolled > 0 {
 		moduleIR.Proofs = nil
 		for _, fn := range moduleIR.Functions {
 			if fn == nil {
@@ -1347,6 +1397,23 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 	implicitBTF := (implicitMapBTF && !includeBTF && (hasUserMapResources(resources) || globalData.HasUsedGlobals())) || (!includeBTF && usesComplexDivide)
 	var dataSections []obj.DataSection
 	if rodataSec, hasRodata := rodata.Section(); hasRodata {
+		var maxDynAppend int64
+		for _, a := range analysesIR {
+			if a == nil {
+				continue
+			}
+			for _, p := range a.DynamicAppendBoundsIR {
+				if (p.FromString && p.StringVal == "") || p.FromSlice {
+					if p.AppendSize > maxDynAppend {
+						maxDynAppend = p.AppendSize
+					}
+				}
+			}
+		}
+		if maxDynAppend > 0 {
+			rodataSec.Data = append(rodataSec.Data, make([]byte, maxDynAppend)...)
+			rodataSec.Size = uint64(len(rodataSec.Data))
+		}
 		if err := addObjectDataSectionMap(mapSpecs, resources, rodataSec); err != nil {
 			return nil, err
 		}
@@ -5157,6 +5224,25 @@ func resultHasAtomicCAS(result *compileResult) bool {
 	return false
 }
 
+func hasUsedNonStdlibRodata(globals *globalLayout) bool {
+	if globals == nil || globals.Image == nil {
+		return false
+	}
+	for g, used := range globals.UsedIR {
+		if !used || g == nil || g.Object == nil || g.Object.Pkg() == nil {
+			continue
+		}
+		first, _, _ := strings.Cut(g.Object.Pkg().Path(), "/")
+		if !strings.Contains(first, ".") {
+			continue
+		}
+		if sym, ok := globals.Image.LookupFrozen(g); ok && sym.Section == ".rodata" {
+			return true
+		}
+	}
+	return false
+}
+
 func hasUsedEmbeddedGlobals(globals *globalLayout, packageSources loader.SourcePackageMap) bool {
 	if globals == nil {
 		return false
@@ -5557,9 +5643,9 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 	}
 	for index := range result.dataSections {
 		oldName := result.dataSections[index].Name
-		// A literal-only pool is private to this entry. Named Go globals
-		// retain their shared section and load-time variable identity.
-		if mir.IsGlobalDataSection(oldName) && (oldName != ".rodata" || len(result.dataSections[index].Variables) != 0) {
+		// A literal-only or stdlib-table-only .rodata pool is private to this entry.
+		// Non-stdlib package .rodata globals retain their shared section identity.
+		if mir.IsGlobalDataSection(oldName) && (oldName != ".rodata" || hasUsedNonStdlibRodata(result.globals)) {
 			continue
 		}
 		newName := oldName + "." + strings.TrimSuffix(strings.Trim(prefix, "_"), "_")
@@ -5574,6 +5660,7 @@ func namespaceCompileResult(result *compileResult, prefix string) error {
 			result.mapResources[newName] = resource
 		}
 		result.dataSections[index].Name = newName
+		result.dataSections[index].Variables = nil
 		for instructionIndex := range result.program.Instructions {
 			instruction := result.program.Instructions[instructionIndex]
 			if instruction.Reference() == oldName {
@@ -6667,9 +6754,6 @@ func checkResolveCallHooks() check.ResolveCallHooks {
 			}
 			if _, ok := bpf.ResolveTaskIdentityCallIR(external); ok {
 				return mir.CallResolution{Kind: callResolveMandatoryBoundary, Contract: mir.ExactContractTaskIdentity}, true
-			}
-			if bpf.IsSlogAttrConstructorIR(external) {
-				return mir.CallResolution{Kind: callResolveMandatoryBoundary, Contract: mir.ExactContractSlog}, true
 			}
 			if _, ok := bpf.ResolveSlogOperationIR(external); ok {
 				return mir.CallResolution{Kind: callResolveMandatoryBoundary, Contract: mir.ExactContractSlog}, true

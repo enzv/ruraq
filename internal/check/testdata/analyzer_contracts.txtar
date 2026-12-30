@@ -75,12 +75,8 @@ func UnboundedSlogString(p *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func UnsupportedSlogNew(*ruraq.Tracepoint) {
-	slog.New(nil) // want `log/slog\.New requires Go runtime semantics`
-}
-
 func UnsupportedSlogSetDefault(*ruraq.Tracepoint) {
-	slog.SetDefault(nil) // want `log/slog\.SetDefault requires Go runtime semantics`
+	slog.SetDefault(nil) // want `log/slog\.SetDefault mutates process-wide runtime state; use a local logger from slog\.New`
 }
 
 func UnbalancedSlog(*ruraq.Tracepoint) {
@@ -330,12 +326,8 @@ func UnboundedSlogString(p *ruraq.XDP) ruraq.Verdict {
 	return ruraq.Pass
 }
 
-func UnsupportedSlogNew(*ruraq.Tracepoint) {
-	slog.New(nil) // want `log/slog\.New requires Go runtime semantics`
-}
-
 func UnsupportedSlogSetDefault(*ruraq.Tracepoint) {
-	slog.SetDefault(nil) // want `log/slog\.SetDefault requires Go runtime semantics`
+	slog.SetDefault(nil) // want `log/slog\.SetDefault mutates process-wide runtime state; use a local logger from slog\.New`
 }
 
 func UnbalancedSlog(*ruraq.Tracepoint) {

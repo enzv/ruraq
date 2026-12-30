@@ -1478,9 +1478,10 @@ type ScratchpadLocal struct {
 // ScratchpadFunction describes the per-CPU scratchpad map backing promoted
 // locals for one function.
 type ScratchpadFunction struct {
-	MapName     string
-	ValueSize   int
-	Allocations map[*Inst]ScratchpadLocal
+	MapName       string
+	ValueSize     int
+	BarrierOffset int
+	Allocations   map[*Inst]ScratchpadLocal
 }
 
 // ScratchpadCompilation maps compiled functions to their planned per-CPU
