@@ -2071,6 +2071,24 @@ func (b *backend) lowerUnsafeStringCallIR(call *InstructionIR) error {
 		b.emitRuntimeTrap()
 		b.mark(okLabel)
 	}
+	if (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) && !lengthVal.IsConst() {
+		if callVal := b.irFunction.Value(call.ID); callVal != nil {
+			if maxLen, bounded := boundedStringLengthIR(callVal, b.analysis, make(map[*ValueIR]bool)); bounded && maxLen > 0 {
+				clampLbl := b.valueLabelIR(call.ID, "unsafe_str_widen_clamp")
+				okLbl := b.valueLabelIR(call.ID, "unsafe_str_widen_ok")
+				b.usesWidenU64 = true
+				b.emit(
+					asm.Call.Label(WidenU64Symbol),
+					asm.Mov.Reg(asm.R1, asm.R0),
+					asm.JGT.Imm(asm.R1, int32(maxLen), clampLbl),
+					asm.Ja.Label(okLbl),
+				)
+				b.mark(clampLbl)
+				b.emit(asm.Mov.Imm(asm.R1, int32(maxLen)))
+				b.mark(okLbl)
+			}
+		}
+	}
 	b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R1, asm.DWord))
 	return nil
 }
@@ -2485,6 +2503,12 @@ func (b *backend) loadStringLength(value *ValueIR, register asm.Register) error 
 	}
 	if offset, ok := b.stringLengthSlotsIR[value.ID]; ok {
 		b.emit(asm.LoadMem(register, asm.R10, offset, asm.DWord))
+		if b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM {
+			// Clear scalar ID on load so branch refinements inside loops do not
+			// propagate back into the stack slot via find_equal_scalars and
+			// defeat verifier state pruning across variable-step iterations.
+			b.emit(asm.And.Imm(register, 0xFFFF))
+		}
 		return nil
 	}
 	return FormatError("string value %s has no bounded runtime length descriptor", value.Name)
@@ -2551,6 +2575,22 @@ func (b *backend) lowerStringConvert(conversion *InstructionIR) error {
 				return err
 			}
 			if offset, ok := b.stringLengthSlotsIR[conversion.ID]; ok {
+				if b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM {
+					if convVal := b.irFunction.Value(conversion.ID); convVal != nil {
+						if maxLen, bounded := boundedStringLengthIR(convVal, b.analysis, make(map[*ValueIR]bool)); bounded && maxLen > 0 {
+							okLbl := b.valueLabelIR(conversion.ID, "conv_str_widen_ok")
+							b.usesWidenU64 = true
+							b.emit(
+								asm.Mov.Reg(asm.R1, asm.R2),
+								asm.Call.Label(WidenU64Symbol),
+								asm.Mov.Reg(asm.R2, asm.R0),
+								asm.JLE.Imm(asm.R2, int32(maxLen), okLbl),
+								asm.Mov.Imm(asm.R2, int32(maxLen)),
+							)
+							b.mark(okLbl)
+						}
+					}
+				}
 				b.emit(asm.StoreMem(asm.R10, offset, asm.R2, asm.DWord))
 			}
 			return nil
@@ -2576,6 +2616,21 @@ func (b *backend) lowerStringConvert(conversion *InstructionIR) error {
 			}
 			if err := b.copyBoundedBytes(asm.R1, asm.R2, storage, maximum, 0, conversion.ID); err != nil {
 				return err
+			}
+			if (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) && maximum > 0 {
+				clampLbl := b.valueLabelIR(conversion.ID, "copy_str_widen_clamp")
+				okLbl := b.valueLabelIR(conversion.ID, "copy_str_widen_ok")
+				b.usesWidenU64 = true
+				b.emit(
+					asm.Mov.Reg(asm.R1, asm.R2),
+					asm.Call.Label(WidenU64Symbol),
+					asm.Mov.Reg(asm.R2, asm.R0),
+					asm.JGT.Imm(asm.R2, int32(maximum), clampLbl),
+					asm.Ja.Label(okLbl),
+				)
+				b.mark(clampLbl)
+				b.emit(asm.Mov.Imm(asm.R2, int32(maximum)))
+				b.mark(okLbl)
 			}
 			return b.storeStringDescriptor(conversion.ID, storage, asm.R0, asm.R2)
 		case *types.Basic:
@@ -2740,6 +2795,19 @@ func (b *backend) lowerStringIndexIR(instruction *InstructionIR) error {
 		return err
 	}
 	done := b.valueLabelIR(instruction.ID, "string_index_done")
+	if b.contract.Kind == ebpf.LSM || b.contract.Kind == ebpf.Syscall {
+		oob := b.valueLabelIR(instruction.ID, "string_index_oob")
+		b.emit(
+			asm.JGE.Imm(asm.R2, int32(maximum), oob),
+			asm.Add.Reg(asm.R1, asm.R2),
+			asm.LoadMem(asm.R0, asm.R1, 0, asm.Byte),
+			asm.Ja.Label(done),
+		)
+		b.mark(oob)
+		b.emit(asm.Mov.Imm(asm.R0, 0))
+		b.mark(done)
+		return b.storeIR(instruction.ID, asm.R0)
+	}
 	for offset := int64(0); offset < maximum; offset++ {
 		next := b.valueLabelIR(instruction.ID, fmt.Sprintf("string_index_next_%d", offset))
 		b.emit(asm.JNE.Imm(asm.R2, int32(offset), next))
@@ -2831,6 +2899,8 @@ func (b *backend) lowerStringSlice(slice *InstructionIR) error {
 			if lowConst != 0 {
 				b.emit(asm.Add.Imm(asm.R1, int32(lowConst)))
 			}
+		} else if b.contract.Kind == ebpf.LSM || b.contract.Kind == ebpf.Syscall {
+			b.emit(asm.Add.Reg(asm.R1, asm.R2))
 		} else {
 			// Dispatch on constant offsets 0..maxLen so every path produces a
 			// constant-offset stack pointer (portable verifiers reject variable-offset

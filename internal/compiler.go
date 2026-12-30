@@ -1475,6 +1475,7 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		return sawDefer
 	}
 	softFloatSubprograms := make(map[string]bool)
+	usesWidenU64 := false
 	for _, functionIR := range moduleIR.Functions {
 		if functionIR == nil {
 			return nil, FormatError("ruraq: semantic plan contains a nil function")
@@ -1775,6 +1776,9 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 		for _, sym := range backend.SoftFloatSubprograms() {
 			softFloatSubprograms[sym] = true
 		}
+		if backend.UsesWidenU64() {
+			usesWidenU64 = true
+		}
 		if len(instructions) > bpf.MaxProgramInstructions {
 			return nil, check.SourceError(functionPackage.Fset, functionIR.Pos, fmt.Sprintf("generated program exceeds %d instructions", bpf.MaxProgramInstructions))
 		}
@@ -1820,6 +1824,18 @@ func (compiler *Compiler) compile(req CompileRequest) (*compileResult, error) {
 				if src, ok := btfSources[orderedFunctionSymbols[0]]; ok {
 					btfSources[sym] = src
 				}
+			}
+		}
+	}
+	if usesWidenU64 {
+		implicitBTF = true
+		sub, meta := bpf.LowerWidenU64Subprogram()
+		sub[0] = btf.WithFuncMetadata(sub[0], meta)
+		instructions = append(instructions, sub...)
+		orderedFunctionSymbols = append(orderedFunctionSymbols, bpf.WidenU64Symbol)
+		if len(orderedFunctionSymbols) > 0 {
+			if src, ok := btfSources[orderedFunctionSymbols[0]]; ok {
+				btfSources[bpf.WidenU64Symbol] = src
 			}
 		}
 	}

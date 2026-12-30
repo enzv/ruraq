@@ -1270,7 +1270,7 @@ func eraseWriteOnlyAllocsIR(fn *mir.Func) int {
 					if !isChanBox {
 						removed[inst] = true
 					}
-				case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpChangeType:
+				case mir.OpFieldAddr, mir.OpIndexAddr, mir.OpChangeType, mir.OpPhi:
 					removed[inst] = true
 				case mir.OpSlice:
 					if len(inst.Args) >= 3 && (len(inst.Args) < 4 || inst.Args[3] == mir.NoValue) {
@@ -1403,6 +1403,10 @@ func eraseWriteOnlyAllocsIR(fn *mir.Func) int {
 								readPaths[path] = true
 								continue
 							}
+						}
+						if path != "" {
+							readPaths[path] = true
+							continue
 						}
 						allDirect = false
 						return
@@ -2928,7 +2932,7 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 		// Allow 1-level peeling of non-root recursive stdlib helpers into
 		// module.Entry so concrete interface/struct arguments can fold and
 		// prune the recursive arm (e.g. handleState.appendAttr on non-group Attrs).
-		isEntryNonRootPeel := module != nil && caller == module.Entry && callee != module.Entry &&
+		isEntryNonRootPeel := module != nil && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath && callee != module.Entry &&
 			callee.PkgPath != module.Entry.PkgPath && calleeNeedsProvenanceInlineIR(module, caller, callee, call, sizes, hooks)
 		if !isEntryNonRootPeel {
 			return false
@@ -2979,7 +2983,7 @@ func canInlineCalleeIR(module *mir.Module, caller, callee *mir.Func, call *mir.I
 		return true
 	}
 	maxCallerOps := maxInlineCallerOps
-	if module != nil && caller == module.Entry {
+	if module != nil && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath {
 		maxCallerOps = maxInlineCallerOps * 2
 		if insns <= maxMicroInlineCalleeOps {
 			maxCallerOps = maxInlineCallerOps * 4
@@ -3317,7 +3321,7 @@ func isConstructorCalleeIR(module *mir.Module, caller, callee *mir.Func, call *m
 		}
 	}
 	_, isStructVal := rt.Underlying().(*types.Struct)
-	isSmallNonRootStructVal := (nonRoot || isStructContainingInterfaceIR(rt)) && module != nil && caller == module.Entry && isStructVal && functionIRInsnCount(callee) <= 32
+	isSmallNonRootStructVal := (nonRoot || isStructContainingInterfaceIR(rt)) && module != nil && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath && isStructVal && functionIRInsnCount(callee) <= 32
 	if !isNonErrorIface && !isStructPtr && !isSmallNonRootStructVal {
 		return false
 	}
@@ -3492,10 +3496,10 @@ func calleeNeedsProvenanceInlineIR(module *mir.Module, caller, callee *mir.Func,
 	if nonRoot && isConstructorCalleeIR(module, caller, callee, call) {
 		return true
 	}
-	if nonRoot && module != nil && caller == module.Entry && isRecoverOnlyDeferCalleeIR(callee) {
+	if nonRoot && module != nil && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath && isRecoverOnlyDeferCalleeIR(callee) {
 		return true
 	}
-	if nonRoot && (functionIRInsnCount(callee) <= 32 || (module != nil && caller == module.Entry && functionIRInsnCount(callee) <= 80)) {
+	if nonRoot && (functionIRInsnCount(callee) <= 32 || (module != nil && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath && functionIRInsnCount(callee) <= 80)) {
 		for _, pID := range callee.Params {
 			if pv := callee.Value(pID); pv != nil && pv.Type != nil {
 				if _, isStruct := types.Unalias(pv.Type).Underlying().(*types.Struct); isStruct {
@@ -4095,7 +4099,7 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 			}
 			leafInlines := 0
 			maxInlines := maxInlinesPerCaller
-			if entrySet[caller] {
+			if entrySet[caller] || (module.Entry != nil && caller.PkgPath == module.Entry.PkgPath) {
 				maxInlines = maxInlinesPerCaller * 2
 			}
 			for inlinesPerCaller[caller] < maxInlines && leafInlines < 128 {
@@ -4114,7 +4118,7 @@ func RefineInlineSubprogramsIR(module *mir.Module, entrySet map[*mir.Func]bool, 
 				}
 				passInlined++
 				totalInlined++
-				if !isLeaf && caller == module.Entry && functionIRInsnCount(caller) > 400 {
+				if !isLeaf && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath && functionIRInsnCount(caller) > 400 {
 					DecomposeMIR(caller)
 					RefineFunctionIR(caller, nil)
 					ForwardLocalStructFieldsIR(module)
@@ -4490,7 +4494,25 @@ func localMutexAllocOnlyUsedByLockUnlock(fn *mir.Func, alloc *mir.Inst) bool {
 		return false
 	}
 	for _, u := range v.Users {
-		if u == nil || u.Operation != mir.OpCall || u.Call == nil || len(u.Call.Args) != 1 || u.Call.Args[0] != alloc.ID {
+		if u == nil {
+			return false
+		}
+		if u.Operation == mir.OpStore && len(u.Args) == 2 && u.Args[1] == alloc.ID {
+			if dst := fn.Value(u.Args[0]); dst != nil && dst.Def != nil &&
+				(dst.Def.Operation == mir.OpFieldAddr || dst.Def.Operation == mir.OpAlloc) {
+				writeOnly := true
+				for _, du := range dst.Users {
+					if du != nil && (du.Operation != mir.OpStore || len(du.Args) != 2 || du.Args[0] != dst.ID) {
+						writeOnly = false
+						break
+					}
+				}
+				if writeOnly {
+					continue
+				}
+			}
+		}
+		if u.Operation != mir.OpCall || u.Call == nil || len(u.Call.Args) != 1 || u.Call.Args[0] != alloc.ID {
 			return false
 		}
 		op, isMutex := syncMutexOperationIR(u.Call)
@@ -5466,7 +5488,7 @@ func isInlineEligibleCalleeIR(module *mir.Module, caller, callee *mir.Func, call
 	if caller.PkgPath != callee.PkgPath && !microInline && !pureLeafMicro && !byteSliceLeaf && !forwardingWrapper && !stringHelper && !provenanceInline && !isConstructorCalleeIR(module, caller, callee, call) {
 		return false
 	}
-	recoverOnlyDefer := module != nil && caller == module.Entry && isRecoverOnlyDeferCalleeIR(callee)
+	recoverOnlyDefer := module != nil && module.Entry != nil && caller.PkgPath == module.Entry.PkgPath && isRecoverOnlyDeferCalleeIR(callee)
 	if (callee.Synthetic != "" && !pureLeafMicro && (!provenanceInline || len(callee.TypeArgs) == 0)) || len(callee.FreeVars) != 0 || len(callee.Blocks) == 0 || (callee.Recover != nil && !recoverOnlyDefer) {
 		return false
 	}
@@ -8394,6 +8416,31 @@ func pruneDeadBranchesIR(module *mir.Module, entrySet map[*mir.Func]bool, global
 						continue
 					}
 					switch inst.Operation {
+					case mir.OpPhi:
+						if len(inst.PhiEdges) > 0 {
+							common := mir.NoValue
+							allSame := true
+							allNil := true
+							for _, e := range inst.PhiEdges {
+								if e.Value == inst.ID {
+									continue
+								}
+								ev := fn.Value(e.Value)
+								if ev == nil || !ev.IsNil() {
+									allNil = false
+								}
+								if common == mir.NoValue {
+									common = e.Value
+								} else if common != e.Value {
+									allSame = false
+								}
+							}
+							if common != mir.NoValue && (allSame || allNil) {
+								replaceValueUsesIR(fn, inst.ID, common)
+								removed[inst] = true
+								folded = true
+							}
+						}
 					case mir.OpUnOp:
 						if len(inst.Args) != 1 {
 							continue
@@ -8858,59 +8905,88 @@ func staticSeqCapLowerBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID
 	return 0, false
 }
 
+type seqLenBoundResult struct {
+	val int64
+	ok  bool
+}
+
 func staticSeqLenUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, depth int) (int64, bool) {
-	if fn == nil || id == mir.NoValue || depth > 96 {
-		return 0, false
+	if seen == nil {
+		seen = make(map[mir.ValueID]bool)
 	}
-	if n, ok := staticConstSeqLenIR(fn, id); ok {
-		return n, true
+	res := staticSeqLenUpperBoundMemoIR(fn, id, seen, make(map[mir.ValueID]seqLenBoundResult), depth)
+	return res.val, res.ok
+}
+
+func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, memo map[mir.ValueID]seqLenBoundResult, depth int) seqLenBoundResult {
+	if fn == nil || id == mir.NoValue || depth > 96 {
+		return seqLenBoundResult{}
+	}
+	if cached, ok := memo[id]; ok {
+		return cached
 	}
 	if seen[id] {
-		return 0, false
+		return seqLenBoundResult{}
+	}
+	if n, ok := staticConstSeqLenIR(fn, id); ok {
+		res := seqLenBoundResult{n, true}
+		memo[id] = res
+		return res
 	}
 	seen[id] = true
-	defer delete(seen, id)
+	var out seqLenBoundResult
+	defer func() {
+		delete(seen, id)
+		memo[id] = out
+	}()
 	v := fn.Value(id)
 	if v == nil || v.Def == nil {
-		return 0, false
+		return seqLenBoundResult{}
 	}
 	switch v.Def.Operation {
 	case mir.OpChangeType:
 		if len(v.Def.Args) == 1 {
-			return staticSeqLenUpperBoundIR(fn, v.Def.Args[0], seen, depth+1)
+			out = staticSeqLenUpperBoundMemoIR(fn, v.Def.Args[0], seen, memo, depth+1)
+			return out
 		}
 	case mir.OpAlloc:
 		if v.Type != nil {
 			if ptr, ok := types.Unalias(v.Type).Underlying().(*types.Pointer); ok {
 				if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
-					return arr.Len(), true
+					out = seqLenBoundResult{arr.Len(), true}
+					return out
 				}
 			}
 		}
 	case mir.OpMakeSlice:
 		if len(v.Def.Args) >= 1 {
-			return mir.ConstantInt64(fn, v.Def.Args[0])
+			n, ok := mir.ConstantInt64(fn, v.Def.Args[0])
+			out = seqLenBoundResult{n, ok}
+			return out
 		}
 	case mir.OpSlice:
 		if len(v.Def.Args) >= 1 {
 			if len(v.Def.Args) >= 3 && v.Def.Args[2] != mir.NoValue {
 				if hi, ok := mir.ConstantInt64(fn, v.Def.Args[2]); ok && hi >= 0 {
-					return hi, true
+					out = seqLenBoundResult{hi, true}
+					return out
 				}
 			}
-			return staticSeqLenUpperBoundIR(fn, v.Def.Args[0], seen, depth+1)
+			out = staticSeqLenUpperBoundMemoIR(fn, v.Def.Args[0], seen, memo, depth+1)
+			return out
 		}
 	case mir.OpCall:
 		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) == 2 {
-			baseMax, ok := staticSeqLenUpperBoundIR(fn, v.Def.Call.Args[0], seen, depth+1)
-			if !ok {
-				return 0, false
+			base := staticSeqLenUpperBoundMemoIR(fn, v.Def.Call.Args[0], seen, memo, depth+1)
+			if !base.ok {
+				return seqLenBoundResult{}
 			}
-			addMax, ok := staticSeqLenUpperBoundIR(fn, v.Def.Call.Args[1], seen, depth+1)
-			if !ok {
-				return 0, false
+			add := staticSeqLenUpperBoundMemoIR(fn, v.Def.Call.Args[1], seen, memo, depth+1)
+			if !add.ok {
+				return seqLenBoundResult{}
 			}
-			return baseMax + addMax, true
+			out = seqLenBoundResult{base.val + add.val, true}
+			return out
 		}
 	case mir.OpPhi:
 		// Separate non-cyclic entry edges from cyclic back-edges.
@@ -8924,45 +9000,48 @@ func staticSeqLenUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID
 			if phiEdgeDependsOnIR(fn, e.Value, id, 0) {
 				backEdges = append(backEdges, e.Value)
 			} else {
-				m, ok := staticSeqLenUpperBoundIR(fn, e.Value, seen, depth+1)
-				if !ok {
-					return 0, false
+				m := staticSeqLenUpperBoundMemoIR(fn, e.Value, seen, memo, depth+1)
+				if !m.ok {
+					return seqLenBoundResult{}
 				}
-				if !hasEntry || m > entryMax {
-					entryMax = m
+				if !hasEntry || m.val > entryMax {
+					entryMax = m.val
 					hasEntry = true
 				}
 			}
 		}
 		if !hasEntry {
-			return 0, false
+			return seqLenBoundResult{}
 		}
 		if len(backEdges) == 0 {
-			return entryMax, true
+			out = seqLenBoundResult{entryMax, true}
+			return out
 		}
 		// Shrinking string/slice phi (e.g. `s = s[width:]`) never grows beyond entryMax.
 		if isStringType(v.Type) {
-			return entryMax, true
+			out = seqLenBoundResult{entryMax, true}
+			return out
 		}
 		// Loop-carried append phi: find a sibling shrinking string/slice phi or
 		// bounded induction phi in the same header block to bound total growth.
 		maxTrips, ok := headerLoopMaxTripsIR(fn, v.Def.Block)
 		if !ok || maxTrips < 0 || maxTrips > 256 {
-			return 0, false
+			return seqLenBoundResult{}
 		}
 		var maxDelta int64
 		for _, be := range backEdges {
 			d, ok := appendDeltaFromPhiIR(fn, be, id, 0)
 			if !ok {
-				return 0, false
+				return seqLenBoundResult{}
 			}
 			if d > maxDelta {
 				maxDelta = d
 			}
 		}
-		return entryMax + maxTrips*maxDelta, true
+		out = seqLenBoundResult{entryMax + maxTrips*maxDelta, true}
+		return out
 	}
-	return 0, false
+	return seqLenBoundResult{}
 }
 
 func phiEdgeDependsOnIR(fn *mir.Func, id, target mir.ValueID, depth int) bool {

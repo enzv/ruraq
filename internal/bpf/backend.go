@@ -891,6 +891,7 @@ type backend struct {
 	functionParameters      map[*ValueIR]FunctionParameterPlanIR
 	softFloatPool           []int16
 	softFloatSubprograms    map[string]bool
+	usesWidenU64            bool
 	callFrames              map[callFrameKey]callFrameStorage
 	hasIndirectResult       bool
 	stringsIR               map[*InstructionIR]int16
@@ -1638,6 +1639,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 				}
 				continue
 			}
+			if len(parameterIR.Users) == 0 {
+				continue
+			}
 			if _, assigned := b.registersIR[parameterIR.ID]; assigned {
 				continue
 			}
@@ -1652,6 +1656,9 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			parameterIR := functionIR.Value(parameterID)
 			if parameterIR == nil {
 				return nil, check.SourceError(fset, functionIR.Pos, "parameter has no module IR value")
+			}
+			if len(parameterIR.Users) == 0 {
+				continue
 			}
 			if _, assigned := b.registersIR[parameterIR.ID]; assigned {
 				continue
@@ -3493,6 +3500,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 					asm.StoreMem(asm.R10, b.sliceCapacitySlotsIR[parameterID], asm.R0, asm.DWord),
 				)
 			default:
+				if len(parameter.Users) == 0 {
+					continue
+				}
 				if param.Location == locationDirectRegister {
 					b.emit(asm.Mov.Reg(asm.R0, currentBPF.Subprogram.ArgumentRegisters[param.SlotIndex]))
 				} else {
@@ -3507,6 +3517,9 @@ func (b *backend) lower() (asm.Instructions, error) {
 		}
 	} else if b.entry && b.contract.EntryABI != nil {
 		for index, parameterID := range b.irFunction.Params {
+			if paramVal := b.irFunction.Value(parameterID); paramVal != nil && len(paramVal.Users) == 0 {
+				continue
+			}
 			if b.contract.Kind == ebpf.Extension {
 				b.emit(asm.Mov.Reg(asm.R0, currentBPF.Subprogram.ArgumentRegisters[index]))
 			} else {
@@ -4945,29 +4958,53 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 			if !hasSource {
 				return FormatError("ruraq: inconsistent IR slice phi node")
 			}
-			if sourceID == phi.ID {
-				continue
-			}
 			lengthSlot, hasLength := b.sliceLengthSlotsIR[phi.ID]
 			capacitySlot, hasCapacity := b.sliceCapacitySlotsIR[phi.ID]
 			if !hasLength || !hasCapacity {
 				return FormatError("slice phi has no descriptor slots")
 			}
-			b.emit(asm.LoadMem(asm.R0, asm.R10, scratch.length, asm.DWord))
-			if b.analysis != nil && b.scratchpad != nil && b.scratchpad.BarrierOffset > 0 {
-				if proof, ok := b.analysis.DynamicPhiSlicesIR[phi]; ok && proof.Backing != NoValue &&
-					proof.Length.IsInt64() && proof.Length.Min != proof.Length.Max && proof.Length.Max > 0 {
-					var ptrSlot int16
-					if backing, ok := b.makeSliceStorageIR[proof.Backing]; ok && backing.scratchMap != "" {
-						ptrSlot = backing.scratchPointer
-					} else if backing, ok := b.localsIR[proof.Backing]; ok && backing.scratchMap != "" {
-						ptrSlot = backing.scratchPointer
-					}
-					if ptrSlot != 0 {
+			if sourceID == phi.ID {
+				if b.analysis != nil && (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) {
+					if proof, ok := b.analysis.DynamicPhiSlicesIR[phi]; ok && proof.Backing != NoValue &&
+						proof.Length.IsInt64() && proof.Length.Min != proof.Length.Max && proof.Length.Max > 0 {
 						widenMax := proof.Length.Max
 						if proof.CapacityUpper > 0 && proof.CapacityUpper < widenMax {
 							widenMax = proof.CapacityUpper
 						}
+						clampLbl := b.newLabel("phi_self_len_clamp")
+						okLbl := b.newLabel("phi_self_len_ok")
+						b.usesWidenU64 = true
+						b.emit(
+							asm.LoadMem(asm.R1, asm.R10, lengthSlot, asm.DWord),
+							asm.Call.Label(WidenU64Symbol),
+							asm.JGT.Imm(asm.R0, int32(widenMax), clampLbl),
+							asm.Ja.Label(okLbl),
+						)
+						b.mark(clampLbl)
+						b.emit(asm.Mov.Imm(asm.R0, int32(widenMax)))
+						b.mark(okLbl)
+						b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
+					}
+				}
+				continue
+			}
+			b.emit(asm.LoadMem(asm.R0, asm.R10, scratch.length, asm.DWord))
+			if b.analysis != nil {
+				if proof, ok := b.analysis.DynamicPhiSlicesIR[phi]; ok && proof.Backing != NoValue &&
+					proof.Length.IsInt64() && proof.Length.Min != proof.Length.Max && proof.Length.Max > 0 {
+					widenMax := proof.Length.Max
+					if proof.CapacityUpper > 0 && proof.CapacityUpper < widenMax {
+						widenMax = proof.CapacityUpper
+					}
+					var ptrSlot int16
+					if b.scratchpad != nil && b.scratchpad.BarrierOffset > 0 {
+						if backing, ok := b.makeSliceStorageIR[proof.Backing]; ok && backing.scratchMap != "" {
+							ptrSlot = backing.scratchPointer
+						} else if backing, ok := b.localsIR[proof.Backing]; ok && backing.scratchMap != "" {
+							ptrSlot = backing.scratchPointer
+						}
+					}
+					if ptrSlot != 0 {
 						okLbl := b.newLabel("phi_len_ok")
 						b.emit(
 							asm.LoadMem(asm.R1, asm.R10, ptrSlot, asm.DWord),
@@ -4976,6 +5013,19 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 							asm.JLE.Imm(asm.R0, int32(widenMax), okLbl),
 							asm.Mov.Imm(asm.R0, int32(widenMax)),
 						)
+						b.mark(okLbl)
+					} else if b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM {
+						clampLbl := b.newLabel("phi_len_clamp")
+						okLbl := b.newLabel("phi_len_ok")
+						b.usesWidenU64 = true
+						b.emit(
+							asm.Mov.Reg(asm.R1, asm.R0),
+							asm.Call.Label(WidenU64Symbol),
+							asm.JGT.Imm(asm.R0, int32(widenMax), clampLbl),
+							asm.Ja.Label(okLbl),
+						)
+						b.mark(clampLbl)
+						b.emit(asm.Mov.Imm(asm.R0, int32(widenMax)))
 						b.mark(okLbl)
 					}
 				}
@@ -4998,10 +5048,97 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 			if !hasLength {
 				return FormatError("string phi has no length descriptor")
 			}
+			b.emit(asm.LoadMem(asm.R0, asm.R10, scratch, asm.DWord))
+			if b.analysis != nil && (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) {
+				if phiVal := b.irFunction.Value(phi.ID); phiVal != nil {
+					if maxLen, bounded := boundedStringLengthIR(phiVal, b.analysis, make(map[*ValueIR]bool)); bounded && maxLen > 0 {
+						clampLbl := b.newLabel("str_phi_len_clamp")
+						okLbl := b.newLabel("str_phi_len_ok")
+						b.usesWidenU64 = true
+						b.emit(
+							asm.Mov.Reg(asm.R1, asm.R0),
+							asm.Call.Label(WidenU64Symbol),
+							asm.JGT.Imm(asm.R0, int32(maxLen), clampLbl),
+							asm.Ja.Label(okLbl),
+						)
+						b.mark(clampLbl)
+						b.emit(asm.Mov.Imm(asm.R0, int32(maxLen)))
+						b.mark(okLbl)
+					}
+				}
+			}
+			b.emit(asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord))
+		}
+	}
+	// In sleepable stack-backed slice loops (e.g., JSON/text escaping loops),
+	// widen non-induction bounded integer phis (such as `start`) at the merge
+	// point so the Linux BPF verifier merges path-dependent scalar states
+	// without losing the induction variable's termination progress.
+	if b.analysis != nil && (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) && len(block.Instructions) > 0 {
+		hasDynSlicePhi := false
+		for _, inst := range block.Instructions {
+			if inst.Operation != IROpPhi {
+				break
+			}
+			if _, ok := b.analysis.DynamicPhiSlicesIR[inst]; ok {
+				hasDynSlicePhi = true
+				break
+			}
+		}
+		term := block.Instructions[len(block.Instructions)-1]
+		condDeps := make(map[ValueID]bool)
+		if term != nil && term.Operation == IROpIf && len(term.Args) == 1 {
+			condDeps[term.Args[0]] = true
+			if cv := b.irFunction.Value(term.Args[0]); cv != nil && cv.Def != nil {
+				for _, a := range cv.Def.Args {
+					condDeps[a] = true
+				}
+			}
+		}
+		for _, phi := range block.Instructions {
+			if phi.Operation != IROpPhi {
+				break
+			}
+			if skipPhiID != NoValue && phi.ID == skipPhiID {
+				continue
+			}
+			if !isInteger(phi.Type) || condDeps[phi.ID] {
+				continue
+			}
+			r := b.analysis.RangeBeforeIR(term, phi.ID)
+			if r.IsInt64() && r.Min == r.Max {
+				continue
+			}
+			if !hasDynSlicePhi {
+				// Outside slice-building loop headers, only widen multi-way
+				// value merges (e.g., decoded runes) whose range is not a small
+				// index/step bound so loop progress stays exact.
+				if len(phi.PhiEdges) < 3 || (r.IsInt64() && r.Min >= 0 && r.Max <= 256) {
+					continue
+				}
+			}
+			if err := b.loadIR(phi.ID, asm.R0); err != nil {
+				return err
+			}
+			b.usesWidenU64 = true
 			b.emit(
-				asm.LoadMem(asm.R0, asm.R10, scratch, asm.DWord),
-				asm.StoreMem(asm.R10, lengthSlot, asm.R0, asm.DWord),
+				asm.Mov.Reg(asm.R1, asm.R0),
+				asm.Call.Label(WidenU64Symbol),
 			)
+			if hasDynSlicePhi && r.IsInt64() && r.Min >= 0 && r.Max > 0 && r.Max <= 256 {
+				clampLbl := b.newLabel("scalar_phi_clamp")
+				okLbl := b.newLabel("scalar_phi_ok")
+				b.emit(
+					asm.JGT.Imm(asm.R0, int32(r.Max), clampLbl),
+					asm.Ja.Label(okLbl),
+				)
+				b.mark(clampLbl)
+				b.emit(asm.Mov.Imm(asm.R0, int32(r.Max)))
+				b.mark(okLbl)
+			}
+			if err := b.storeIR(phi.ID, asm.R0); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -5266,6 +5403,27 @@ func (b *backend) lowerInstruction(blockIR *BlockIR, instructionIR *InstructionI
 				}
 				if err := b.zeroMemoryAt(asm.R1, 0, local.size, int(b.sizes.Alignof(pointer.Elem()))); err != nil {
 					return err
+				}
+			} else if local.size >= 64 && (b.contract.Kind == ebpf.LSM || b.contract.Kind == ebpf.Syscall) {
+				// Initialize large sleepable stack buffers with a widened runtime 0
+				// using sub-8-byte stores (STACK_MISC instead of STACK_ZERO) so
+				// verifier state pruning merges unmodified and written buffer paths.
+				b.usesWidenU64 = true
+				b.emit(
+					asm.Mov.Imm(asm.R1, 0),
+					asm.Call.Label(WidenU64Symbol),
+				)
+				for position := 0; position < local.size; {
+					rem := local.size - position
+					off := int(local.offset) + position
+					width, step := asm.Byte, 1
+					if rem >= 4 && off%4 == 0 {
+						width, step = asm.Word, 4
+					} else if rem >= 2 && off%2 == 0 {
+						width, step = asm.Half, 2
+					}
+					b.emit(asm.StoreMem(asm.R10, local.offset+int16(position), asm.R0, width))
+					position += step
 				}
 			} else {
 				b.zeroMemory(local.offset, local.size)
@@ -9596,7 +9754,7 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 		}
 	}
 	done := b.newLabel("append_done")
-	if isScratchBacking || b.contract.Kind == ebpf.Syscall {
+	if isScratchBacking || b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM {
 		// Scratchpad-backed slices (PerCPUArray map values) and sleepable
 		// syscall stack buffers (Linux 6.6+) support verifier-bounded register
 		// offsets (0 <= len <= maximum) directly without unrolling every length.
@@ -9627,16 +9785,29 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 			if err := b.loadIR(call.Call.Args[1], asm.R3); err != nil {
 				return err
 			}
-			copyDone := b.newLabel("append_str_copy_done")
-			for index := int64(0); index < proof.AppendSize; index++ {
+			if !isScratchBacking && (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) && proof.AppendSize >= 4 {
+				// Copy via bpf_probe_read_kernel(dst, len, src) in zero branches
+				// instead of unrolling AppendSize conditional byte copies.
 				b.emit(
-					asm.JLE.Imm(asm.R4, int32(index), copyDone),
-					asm.LoadMem(asm.R0, asm.R3, int16(index), asm.Byte),
-					asm.StoreMem(asm.R1, int16(index), asm.R0, asm.Byte),
+					asm.Mov.Reg(asm.R5, asm.R2),
+					asm.Add.Reg(asm.R5, asm.R4),
+					asm.StoreMem(asm.R10, lengthSlot, asm.R5, asm.DWord),
+					asm.Mov.Reg(asm.R2, asm.R4),
+					asm.FnProbeReadKernel.Call(),
+					asm.LoadMem(asm.R2, asm.R10, lengthSlot, asm.DWord),
 				)
+			} else {
+				copyDone := b.newLabel("append_str_copy_done")
+				for index := int64(0); index < proof.AppendSize; index++ {
+					b.emit(
+						asm.JLE.Imm(asm.R4, int32(index), copyDone),
+						asm.LoadMem(asm.R0, asm.R3, int16(index), asm.Byte),
+						asm.StoreMem(asm.R1, int16(index), asm.R0, asm.Byte),
+					)
+				}
+				b.mark(copyDone)
+				b.emit(asm.Add.Reg(asm.R2, asm.R4))
 			}
-			b.mark(copyDone)
-			b.emit(asm.Add.Reg(asm.R2, asm.R4))
 			if isScratchBacking && proof.FromSlice && b.scratchpad != nil && b.scratchpad.BarrierOffset > 0 && scratchPtrSlot != 0 {
 				// Route the updated slice length through the per-CPU scratchpad
 				// map value so the Linux BPF verifier widens exact-constant
@@ -9649,6 +9820,21 @@ func (b *backend) lowerDynamicAppend(call *InstructionIR, proof dynamicAppendPro
 					asm.LoadMem(asm.R0, asm.R10, scratchPtrSlot, asm.DWord),
 					asm.StoreMem(asm.R0, int16(b.scratchpad.BarrierOffset), asm.R2, asm.DWord),
 					asm.LoadMem(asm.R2, asm.R0, int16(b.scratchpad.BarrierOffset), asm.DWord),
+					asm.JGT.Imm(asm.R2, int32(widenMax), done),
+				)
+			} else if !isScratchBacking && (b.contract.Kind == ebpf.Syscall || b.contract.Kind == ebpf.LSM) {
+				// Sleepable stack-backed slices have no per-CPU scratchpad map;
+				// widen via a 2-insn BTF_FUNC_GLOBAL subprogram so the verifier
+				// merges exact-constant length states into [0, widenMax].
+				widenMax := proof.Base.CapacityUpper
+				if proof.Result.Length.IsInt64() && proof.Result.Length.Max > 0 && proof.Result.Length.Max < widenMax {
+					widenMax = proof.Result.Length.Max
+				}
+				b.usesWidenU64 = true
+				b.emit(
+					asm.Mov.Reg(asm.R1, asm.R2),
+					asm.Call.Label(WidenU64Symbol),
+					asm.Mov.Reg(asm.R2, asm.R0),
 					asm.JGT.Imm(asm.R2, int32(widenMax), done),
 				)
 			}
@@ -11397,6 +11583,32 @@ func (b *backend) SoftFloatSubprograms() []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// WidenU64Symbol is the BTF_FUNC_GLOBAL subprogram used to widen scalar
+// lengths in stack-backed sleepable programs without requiring a scratchpad map.
+const WidenU64Symbol = "__ruraq_widen_u64"
+
+// UsesWidenU64 reports whether this function calls WidenU64Symbol.
+func (b *backend) UsesWidenU64() bool { return b.usesWidenU64 }
+
+// LowerWidenU64Subprogram emits a 2-instruction BTF_FUNC_GLOBAL subprogram
+// (u64 -> u64) returning its argument unchanged.
+func LowerWidenU64Subprogram() (asm.Instructions, *btf.Func) {
+	u64 := &btf.Int{Name: "u64", Size: 8, Encoding: btf.Unsigned}
+	meta := &btf.Func{
+		Name:    WidenU64Symbol,
+		Linkage: btf.GlobalFunc,
+		Type: &btf.FuncProto{
+			Return: u64,
+			Params: []btf.FuncParam{{Name: "x", Type: u64}},
+		},
+	}
+	code := asm.Instructions{
+		asm.Mov.Reg(asm.R0, asm.R1).WithSymbol(WidenU64Symbol),
+		asm.Return(),
+	}
+	return code, meta
 }
 
 // FinishMetrics returns exported codegen metrics for the lowered function.

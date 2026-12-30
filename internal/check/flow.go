@@ -7243,8 +7243,9 @@ func PlanLargeLocalScratchpads(module *mir.Module, allowMaps bool, hooks EscapeH
 					// alloc([1024]byte) + slice(alloc, 0, 0). Shrink such
 					// zero-length slice backing arrays to a stack-safe ceiling
 					// when cap() is not observed.
-					const sleepableStackSliceCap = 112
-					const sleepableUnusedSliceCap = 16
+					const sleepableStackSliceCap = 104
+					const sleepableMaxStackSliceCap = 104
+					const sleepableUnusedSliceCap = 1
 					if !allowMaps {
 						if arr, isArr := types.Unalias(pointer.Elem()).Underlying().(*types.Array); isArr &&
 							isByteType(arr.Elem()) && arr.Len() > sleepableUnusedSliceCap &&
@@ -7253,8 +7254,8 @@ func PlanLargeLocalScratchpads(module *mir.Module, allowMaps bool, hooks EscapeH
 							targetCap := int64(sleepableStackSliceCap)
 							if !sliceAllocationHasAppendIR(function, allocation.ID) {
 								targetCap = sleepableUnusedSliceCap
-							} else if est, ok := sliceAllocationMaxLenBoundIR(function, allocation.ID); ok && est < targetCap {
-								targetCap = max(int64(64), (est+15)&^7)
+							} else if est, ok := sliceAllocationMaxLenBoundIR(function, allocation.ID); ok && est > 0 {
+								targetCap = min(int64(sleepableMaxStackSliceCap), max(int64(64), (est+15)&^7))
 							}
 							if arr.Len() > targetCap {
 								shrunk := types.NewPointer(types.NewArray(arr.Elem(), targetCap))
@@ -7303,15 +7304,22 @@ func PlanLargeLocalScratchpads(module *mir.Module, allowMaps bool, hooks EscapeH
 					// remains after specialization, shrink its capacity to a
 					// stack-safe ceiling (160 bytes) so flow analysis can prove
 					// bounds directly on the BPF stack.
-					const sleepableStackSliceCap = 112
+					const sleepableStackSliceCap = 104
+					const sleepableMaxStackSliceCap = 104
 					if !allowMaps && elemSize == 1 && capVal > sleepableStackSliceCap && allocation.Args[1] != mir.NoValue {
 						if !sliceAllocationObservesCapIR(function, allocation.ID, capVal) {
-							var capType types.Type = types.Typ[types.Int]
-							if cv := function.Value(allocation.Args[1]); cv != nil && cv.Type != nil {
-								capType = cv.Type
+							targetCap := int64(sleepableStackSliceCap)
+							if est, ok := sliceAllocationMaxLenBoundIR(function, allocation.ID); ok && est > 0 {
+								targetCap = min(int64(sleepableMaxStackSliceCap), max(int64(64), (est+15)&^7))
 							}
-							allocation.Args[1] = function.NewConst(constant.MakeInt64(sleepableStackSliceCap), capType)
-							capVal = sleepableStackSliceCap
+							if capVal > targetCap {
+								var capType types.Type = types.Typ[types.Int]
+								if cv := function.Value(allocation.Args[1]); cv != nil && cv.Type != nil {
+									capType = cv.Type
+								}
+								allocation.Args[1] = function.NewConst(constant.MakeInt64(targetCap), capType)
+								capVal = targetCap
+							}
 						}
 					}
 					if !PointerDoesNotEscapeIR(module, function, allocation) {
@@ -11811,6 +11819,36 @@ func boundedStringLengthIR(value *ValueIR, analysis *functionAnalysis, _ map[*Va
 	return boundedStringLengthWithParamsIR(value, analysis, nil, nil)
 }
 
+func samePureScalarExprIR(fn *FunctionIR, aID, bID ValueID, depth int) bool {
+	if aID == bID {
+		return true
+	}
+	if fn == nil || depth <= 0 || aID == NoValue || bID == NoValue {
+		return false
+	}
+	a, b := fn.Value(aID), fn.Value(bID)
+	if a == nil || b == nil {
+		return false
+	}
+	if ac, aok := constantInt64IR(fn, aID); aok {
+		bc, bok := constantInt64IR(fn, bID)
+		return bok && ac == bc
+	}
+	if a.Def == nil || b.Def == nil || a.Def.Operation != b.Def.Operation || a.Def.Token != b.Def.Token || len(a.Def.Args) != len(b.Def.Args) {
+		return false
+	}
+	switch a.Def.Operation {
+	case IROpBinOp, IROpUnOp, IROpConvert, IROpChangeType:
+		for i := range a.Def.Args {
+			if !samePureScalarExprIR(fn, a.Def.Args[i], b.Def.Args[i], depth-1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis, paramBounds map[*ValueIR]int64, _ map[*ValueIR]bool) (int64, bool) {
 	if value == nil || value.ID == NoValue || value.Function == nil || !isStringType(value.Type) {
 		return 0, false
@@ -11972,11 +12010,11 @@ func boundedStringLengthWithParamsIR(value *ValueIR, analysis *functionAnalysis,
 				}
 				if hiVal, loVal := arg(2), arg(1); hiVal != nil && loVal != nil && hiVal.Def != nil &&
 					hiVal.Def.Operation == IROpBinOp && hiVal.Def.Token == token.ADD && len(hiVal.Def.Args) == 2 {
-					if hiVal.Def.Args[0] == loVal.ID {
+					if samePureScalarExprIR(fn, hiVal.Def.Args[0], loVal.ID, 2) {
 						if k, ok := constantInt64IR(fn, hiVal.Def.Args[1]); ok && k >= 0 && k <= br.val {
 							return int64BoolResult{k, true}
 						}
-					} else if hiVal.Def.Args[1] == loVal.ID {
+					} else if samePureScalarExprIR(fn, hiVal.Def.Args[1], loVal.ID, 2) {
 						if k, ok := constantInt64IR(fn, hiVal.Def.Args[0]); ok && k >= 0 && k <= br.val {
 							return int64BoolResult{k, true}
 						}

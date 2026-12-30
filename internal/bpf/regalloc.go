@@ -1112,7 +1112,32 @@ func colorNonEscapingAllocs(function *FunctionIR, omitted map[*InstructionIR]boo
 										work = append(work, uv)
 									}
 								} else if user.Call == nil || (user.Call.Builtin != "len" && user.Call.Builtin != "cap" && user.Call.Builtin != "append") {
-									unsafe = true
+									safeDirect := false
+									if user.Call != nil && user.Call.StaticCallee != nil && user.Call.StaticCallee.Signature != nil {
+										safeDirect = true
+										res := user.Call.StaticCallee.Signature.Results()
+										for ri := range res.Len() {
+											if !isScalar(res.At(ri).Type()) {
+												safeDirect = false
+												break
+											}
+										}
+										if safeDirect {
+											for _, argID := range user.Call.Args {
+												if argID == cur.ID {
+													continue
+												}
+												av := function.Value(argID)
+												if av == nil || !isScalar(av.Type) {
+													safeDirect = false
+													break
+												}
+											}
+										}
+									}
+									if !safeDirect {
+										unsafe = true
+									}
 								}
 							}
 						}

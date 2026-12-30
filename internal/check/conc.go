@@ -4208,9 +4208,23 @@ func validateDynamicObjectUse(fn *FunctionIR, plan *objectOwnershipFunctionPlan,
 		if len(inst.Args) >= 2 && arenaValueHasOrigin(fn, inst.Args[0], tok, nil) && !arenaValueHasOrigin(fn, inst.Args[1], tok, nil) {
 			return nil
 		}
-		if len(inst.Args) >= 2 && isObjectAllocationValue(fn, inst.Args[1], alloc, plan) {
-			if st := fn.Value(inst.Args[0]); st != nil && st.Def != nil && st.Def.Operation == IROpAlloc && !st.Def.Heap {
-				return nil
+		if len(inst.Args) >= 2 && (isObjectAllocationValue(fn, inst.Args[1], alloc, plan) || dynamicObjectOrigin(fn, inst.Args[1], plan) == alloc) {
+			if st := fn.Value(inst.Args[0]); st != nil && st.Def != nil {
+				if st.Def.Operation == IROpAlloc && !st.Def.Heap {
+					return nil
+				}
+				if st.Def.Operation == IROpFieldAddr {
+					writeOnly := true
+					for _, du := range st.Users {
+						if du != nil && (du.Operation != IROpStore || len(du.Args) != 2 || du.Args[0] != st.ID) {
+							writeOnly = false
+							break
+						}
+					}
+					if writeOnly {
+						return nil
+					}
+				}
 			}
 		}
 	case IROpUnOp:
@@ -4257,6 +4271,9 @@ func supportedStaticInterfaceValueIR(fn *FunctionIR, inst *InstructionIR) bool {
 	if c == nil || !supportedInterfaceConcreteValue(c.Type) {
 		return false
 	}
+	if v := fn.Value(inst.ID); v != nil && len(v.Users) == 0 {
+		return true
+	}
 	return staticInterfaceValueUsedOnlyByCallsIR(fn, inst.ID) || staticInterfaceValueHasPlannedAssertionIR(fn, inst)
 }
 
@@ -4293,6 +4310,23 @@ func staticInterfaceValueUsedOnlyByCallsIR(fn *FunctionIR, id ValueID) bool {
 					return false
 				}
 				foundCall = true
+			case IROpStore:
+				if len(u.Args) == 2 && u.Args[1] == v.ID {
+					if dst := fn.Value(u.Args[0]); dst != nil && dst.Def != nil &&
+						(dst.Def.Operation == IROpFieldAddr || dst.Def.Operation == IROpAlloc) {
+						writeOnly := true
+						for _, du := range dst.Users {
+							if du != nil && (du.Operation != IROpStore || len(du.Args) != 2 || du.Args[0] != dst.ID) {
+								writeOnly = false
+								break
+							}
+						}
+						if writeOnly {
+							continue
+						}
+					}
+				}
+				return false
 			default:
 				return false
 			}

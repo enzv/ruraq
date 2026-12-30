@@ -1462,6 +1462,9 @@ func validateSemanticInstructionIR(module *ModuleIR, function *FunctionIR, instr
 			return reject(rejectProof, "Phi value has no supported scalar representation")
 		}
 		if _, slice := types.Unalias(instruction.Type).Underlying().(*types.Slice); slice {
+			if v := function.Value(instruction.ID); v != nil && len(v.Users) == 0 {
+				return nil
+			}
 			if _, fixed := analysis.DynamicPhiSlicesIR[instruction]; !fixed {
 				proof, proven := semanticStaticSlicePhiProofIR(function, instruction, analysis, make(map[*InstructionIR]bool))
 				if !proven {

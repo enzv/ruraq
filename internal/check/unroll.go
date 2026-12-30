@@ -30,15 +30,17 @@ func UnrollSmallConstantLoopsIR(module *mir.Module, peeled map[*mir.Block]bool) 
 	if peeled == nil {
 		peeled = make(map[*mir.Block]bool)
 	}
-	if len(module.Entry.Blocks) < 2 {
-		return 0
-	}
 	total := 0
-	for range 8 {
-		if !unrollOneSmallLoopInFuncIR(module, module.Entry, peeled) {
-			break
+	for _, fn := range module.Functions {
+		if fn == nil || fn.PkgPath != module.Entry.PkgPath || len(fn.Blocks) < 2 {
+			continue
 		}
-		total++
+		for range 8 {
+			if !unrollOneSmallLoopInFuncIR(module, fn, peeled) {
+				break
+			}
+			total++
+		}
 	}
 	return total
 }
