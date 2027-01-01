@@ -11178,6 +11178,9 @@ func (b *backend) validateCallStorage(convention callConvention) error {
 		if parameter == nil {
 			return FormatError("subprogram parameter is missing from module IR")
 		}
+		if _, callback := b.functionParameters[parameter]; callback {
+			continue
+		}
 		if _, ok := b.aggregatesIR[parameterID]; ok {
 			continue
 		}

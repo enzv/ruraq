@@ -18309,17 +18309,21 @@ func TestSubprogramCallPreservesAllocatedRegisters(t *testing.T) {
 	if callIndex < 0 {
 		t.Fatal("program has no subprogram call")
 	}
-	if callIndex < len(calleeSavedRegisters) || callIndex+len(calleeSavedRegisters) >= len(program.Instructions) {
-		t.Fatal("subprogram call has no caller-save sequence")
-	}
-	for index, register := range calleeSavedRegisters {
-		store := program.Instructions[callIndex-len(calleeSavedRegisters)+index]
-		load := program.Instructions[callIndex+1+index]
-		if store.OpCode != asm.StoreMemOp(asm.DWord) || store.Dst != asm.R10 || store.Src != register {
-			t.Errorf("call does not save %s immediately before the subprogram", register)
+	// Ordinary BPF subprogram calls preserve R6..R9 in the callee frame, so
+	// callers must not emit a redundant 4-slot manual save/restore bracket.
+	if callIndex >= len(calleeSavedRegisters) && callIndex+len(calleeSavedRegisters) < len(program.Instructions) {
+		savedAll := true
+		for index, register := range calleeSavedRegisters {
+			store := program.Instructions[callIndex-len(calleeSavedRegisters)+index]
+			load := program.Instructions[callIndex+1+index]
+			if store.OpCode != asm.StoreMemOp(asm.DWord) || store.Dst != asm.R10 || store.Src != register ||
+				load.OpCode != asm.LoadMemOp(asm.DWord) || load.Dst != register || load.Src != asm.R10 || load.Offset != store.Offset {
+				savedAll = false
+				break
+			}
 		}
-		if load.OpCode != asm.LoadMemOp(asm.DWord) || load.Dst != register || load.Src != asm.R10 || load.Offset != store.Offset {
-			t.Errorf("call does not restore %s from its caller stack slot", register)
+		if savedAll {
+			t.Errorf("caller emitted redundant manual R6..R9 save/restore sequence around subprogram call")
 		}
 	}
 	target := program.Instructions[callIndex].Reference()
