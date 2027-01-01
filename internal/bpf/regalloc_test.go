@@ -180,3 +180,287 @@ func TestAllocateScalarsTracksImplicitPacketRootAndClosureCaptures(t *testing.T)
 		}
 	}
 }
+
+func TestLinearScanDisjointSharingThreeAndFourOwnerRegressions(t *testing.T) {
+	// Single-register pool (R6) forces exact conflict/eviction decisions.
+	regs := []asm.Register{asm.R6}
+
+	// 1. Three-owner case: A (block 1) and B (block 2) share R6 safely;
+	// C overlaps both linearly and interferes with A ONLY.
+	// C MUST NOT share R6 while A still owns it. With C.end < A.end, C may evict
+	// A while preserving B (since C and B are disjoint).
+	t.Run("ThreeOwnerEvictsOnlyConflictingOwner", func(t *testing.T) {
+		ivs := []liveInterval{
+			{value: 1, start: 0, end: 10, regAllowed: true, liveBlocks: []uint64{1 << 1}},          // A
+			{value: 2, start: 1, end: 10, regAllowed: true, liveBlocks: []uint64{1 << 2}},          // B (disjoint from A)
+			{value: 3, start: 2, end: 6, regAllowed: true, liveBlocks: []uint64{1 << 1}},           // C (interferes with A only, ends earlier)
+		}
+		got := assignRegistersLinearScan(ivs, regs, nil, true)
+		if got[2] != asm.R6 || got[3] != asm.R6 {
+			t.Fatalf("want B(2) and C(3) in R6, got %+v", got)
+		}
+		if _, hasA := got[1]; hasA {
+			t.Fatalf("A(1) must be evicted when C(3) takes R6; got %+v", got)
+		}
+	})
+
+	// 2. Three-owner no-evict case: C ends AFTER A -> C must spill, keeping A and B.
+	t.Run("ThreeOwnerSpillsLongerCandidate", func(t *testing.T) {
+		ivs := []liveInterval{
+			{value: 1, start: 0, end: 8, regAllowed: true, liveBlocks: []uint64{1 << 1}},
+			{value: 2, start: 1, end: 8, regAllowed: true, liveBlocks: []uint64{1 << 2}},
+			{value: 3, start: 2, end: 12, regAllowed: true, liveBlocks: []uint64{1 << 1}},
+		}
+		got := assignRegistersLinearScan(ivs, regs, nil, true)
+		if got[1] != asm.R6 || got[2] != asm.R6 {
+			t.Fatalf("want A(1) and B(2) preserved in R6, got %+v", got)
+		}
+		if _, hasC := got[3]; hasC {
+			t.Fatalf("C(3) must NOT share R6 with conflicting A(1): %+v", got)
+		}
+	})
+
+	// 3. Four-owner multi-conflict case: D conflicts with BOTH A and B (blocks 1|2).
+	// Single-victim eviction MUST reject R6, preserving both A and B.
+	t.Run("FourOwnerMultiConflictBlocksEviction", func(t *testing.T) {
+		ivs := []liveInterval{
+			{value: 1, start: 0, end: 10, regAllowed: true, liveBlocks: []uint64{1 << 1}},
+			{value: 2, start: 1, end: 10, regAllowed: true, liveBlocks: []uint64{1 << 2}},
+			{value: 4, start: 2, end: 5, regAllowed: true, liveBlocks: []uint64{(1 << 1) | (1 << 2)}}, // D conflicts with both A and B
+		}
+		got := assignRegistersLinearScan(ivs, regs, nil, true)
+		if got[1] != asm.R6 || got[2] != asm.R6 {
+			t.Fatalf("want A(1) and B(2) preserved in R6, got %+v", got)
+		}
+		if _, hasD := got[4]; hasD {
+			t.Fatalf("D(4) wrongly evicted only one of two conflicting owners: %+v", got)
+		}
+	})
+
+	// 4. Conservative nil liveBlocks (e.g. defer/allBlocks) must never share.
+	t.Run("NilLiveBlocksConservative", func(t *testing.T) {
+		ivs := []liveInterval{
+			{value: 1, start: 0, end: 8, regAllowed: true, liveBlocks: nil},
+			{value: 2, start: 1, end: 8, regAllowed: true, liveBlocks: []uint64{1 << 2}},
+		}
+		got := assignRegistersLinearScan(ivs, regs, nil, true)
+		if got[1] == asm.R6 && got[2] == asm.R6 {
+			t.Fatalf("nil liveBlocks value shared R6: %+v", got)
+		}
+	})
+}
+
+// independentLivenessOracle computes exact per-instruction live sets via a
+// standalone backward dataflow fixed point over CFG blocks (independent of
+// computeBlockLiveness / liveBlocks bitsets) and asserts that no two values
+// simultaneously live at any definition, use, or phi-edge transfer share a reg.
+func independentLivenessOracle(t *testing.T, fn *FunctionIR, alloc scalarAllocation) {
+	t.Helper()
+	liveIn := make(map[*BlockIR]map[ValueID]bool, len(fn.Blocks))
+	liveOut := make(map[*BlockIR]map[ValueID]bool, len(fn.Blocks))
+	for _, b := range fn.Blocks {
+		liveIn[b] = make(map[ValueID]bool)
+		liveOut[b] = make(map[ValueID]bool)
+	}
+	instUses := func(inst *InstructionIR) []ValueID {
+		var u []ValueID
+		if inst.Operation != IROpPhi {
+			u = append(u, inst.Args...)
+			if inst.Call != nil {
+				if inst.Call.Value != NoValue {
+					u = append(u, inst.Call.Value)
+				}
+				u = append(u, inst.Call.Args...)
+			}
+		}
+		return u
+	}
+	changed := true
+	for changed {
+		changed = false
+		for i := len(fn.Blocks) - 1; i >= 0; i-- {
+			b := fn.Blocks[i]
+			out := make(map[ValueID]bool)
+			for _, succ := range b.Successors {
+				for id := range liveIn[succ] {
+					out[id] = true
+				}
+				for _, inst := range succ.Instructions {
+					if inst.Operation != IROpPhi {
+						break
+					}
+					for _, e := range inst.PhiEdges {
+						if e.Pred == b && e.Value != NoValue {
+							out[e.Value] = true
+						}
+					}
+				}
+			}
+			cur := make(map[ValueID]bool, len(out))
+			for id := range out {
+				cur[id] = true
+			}
+			for j := len(b.Instructions) - 1; j >= 0; j-- {
+				inst := b.Instructions[j]
+				if inst.ID != NoValue && inst.Operation != IROpPhi {
+					delete(cur, inst.ID)
+				}
+				for _, u := range instUses(inst) {
+					if u != NoValue {
+						cur[u] = true
+					}
+				}
+			}
+			for _, inst := range b.Instructions {
+				if inst.Operation == IROpPhi && inst.ID != NoValue {
+					delete(cur, inst.ID)
+				}
+			}
+			if len(out) != len(liveOut[b]) {
+				changed = true
+			} else {
+				for k := range out {
+					if !liveOut[b][k] {
+						changed = true
+						break
+					}
+				}
+			}
+			if len(cur) != len(liveIn[b]) {
+				changed = true
+			} else {
+				for k := range cur {
+					if !liveIn[b][k] {
+						changed = true
+						break
+					}
+				}
+			}
+			liveOut[b], liveIn[b] = out, cur
+		}
+	}
+
+	checkNoConflict := func(site string, live map[ValueID]bool) {
+		byReg := make(map[asm.Register]ValueID)
+		for id := range live {
+			if r, ok := alloc.registers[id]; ok {
+				if prev, dup := byReg[r]; dup && prev != id {
+					t.Fatalf("liveness oracle conflict at %s: values %d and %d both live in %s", site, prev, id, r)
+				}
+				byReg[r] = id
+			}
+		}
+	}
+	for _, b := range fn.Blocks {
+		cur := make(map[ValueID]bool, len(liveOut[b]))
+		for id := range liveOut[b] {
+			cur[id] = true
+		}
+		checkNoConflict("block_out", cur)
+		for j := len(b.Instructions) - 1; j >= 0; j-- {
+			inst := b.Instructions[j]
+			if inst.ID != NoValue && inst.Operation != IROpPhi {
+				cur[inst.ID] = true
+				checkNoConflict("def", cur)
+				delete(cur, inst.ID)
+			}
+			for _, u := range instUses(inst) {
+				if u != NoValue {
+					cur[u] = true
+				}
+			}
+			checkNoConflict("use", cur)
+		}
+	}
+}
+
+func TestAllocateScalarsDiamondDisjointSharingVerifiedByOracle(t *testing.T) {
+	// Diamond CFG: entry -> (thenBlk | elseBlk) -> joinBlk.
+	// 5 scalar values live in thenBlk (1..4 + cond) and 4 in elseBlk (5..8)
+	// Build a diamond CFG where an entry-defined value (used only in thenBlk)
+	// has a linear RPO interval spanning across elseBlk, while elseBlk defines
+	// its own scalar value. With only R6 available (R7, R8, R9 reserved), the
+	// entry->thenBlk value and elseBlk value have overlapping linear spans but
+	// disjoint liveBlocks and MUST share R6, verified by independentLivenessOracle.
+	u64 := types.Typ[types.Uint64]
+	fn := &FunctionIR{Values: []*ValueIR{nil}}
+	entry := &BlockIR{Index: 0, Function: fn}
+	thenBlk := &BlockIR{Index: 1, Function: fn}
+	elseBlk := &BlockIR{Index: 2, Function: fn}
+	joinBlk := &BlockIR{Index: 3, Function: fn}
+	fn.Blocks = []*BlockIR{entry, thenBlk, elseBlk, joinBlk}
+	entry.Successors = []*BlockIR{thenBlk, elseBlk}
+	thenBlk.Predecessors, thenBlk.Successors = []*BlockIR{entry}, []*BlockIR{joinBlk}
+	elseBlk.Predecessors, elseBlk.Successors = []*BlockIR{entry}, []*BlockIR{joinBlk}
+	joinBlk.Predecessors = []*BlockIR{thenBlk, elseBlk}
+
+	addParam := func() ValueID {
+		id := ValueID(len(fn.Values))
+		fn.Values = append(fn.Values, &ValueIR{ID: id, Kind: ValParam, Type: u64, Function: fn})
+		fn.Params = append(fn.Params, id)
+		return id
+	}
+	addOp := func(b *BlockIR, op IROperation, args ...ValueID) *InstructionIR {
+		id := ValueID(len(fn.Values))
+		inst := &InstructionIR{ID: id, Operation: op, Type: u64, Args: args, Block: b}
+		fn.Values = append(fn.Values, &ValueIR{ID: id, Kind: ValInstr, Type: u64, Function: fn, Def: inst})
+		b.Instructions = append(b.Instructions, inst)
+		return inst
+	}
+
+	p0 := addParam()
+	// v1 and v2 are defined in entry and used ONLY in thenBlk; p0 is used in
+	// entry and elseBlk. With R9 reserved (only R6, R7, R8 available):
+	// - In entry: p0, v1, v2 occupy R6, R7, R8 (zero spills).
+	// - RPO visits elseBlk before thenBlk, so v1 and v2 linearly span across
+	//   elseBlk while their liveBlocks are {entry, thenBlk}.
+	// - Inside elseBlk, p0 is still live (holding its register), so e1 and e2
+	//   MUST share registers with v1 and v2 rather than spilling.
+	v1 := addOp(entry, IROpBinOp, p0, p0)
+	v2 := addOp(entry, IROpBinOp, p0, v1.ID)
+	entry.Instructions = append(entry.Instructions, &InstructionIR{Block: entry, Operation: IROpIf, Args: []ValueID{p0}, Targets: []*BlockIR{thenBlk, elseBlk}})
+
+	tOut := addOp(thenBlk, IROpBinOp, v1.ID, v2.ID)
+	thenBlk.Instructions = append(thenBlk.Instructions, &InstructionIR{Block: thenBlk, Operation: IROpJump, Targets: []*BlockIR{joinBlk}})
+
+	e1 := addOp(elseBlk, IROpBinOp, p0, p0)
+	eOut := addOp(elseBlk, IROpBinOp, p0, e1.ID)
+	elseBlk.Instructions = append(elseBlk.Instructions, &InstructionIR{Block: elseBlk, Operation: IROpJump, Targets: []*BlockIR{joinBlk}})
+
+	phi := addOp(joinBlk, IROpPhi)
+	phi.PhiEdges = []PhiEdgeIR{{Pred: thenBlk, Value: tOut.ID}, {Pred: elseBlk, Value: eOut.ID}}
+	joinBlk.Instructions = append(joinBlk.Instructions, &InstructionIR{Block: joinBlk, Operation: IROpReturn, Args: []ValueID{phi.ID}})
+
+	for _, b := range fn.Blocks {
+		for _, inst := range b.Instructions {
+			for _, a := range inst.Args {
+				if v := fn.Value(a); v != nil {
+					v.Users = append(v.Users, inst)
+				}
+			}
+			for _, e := range inst.PhiEdges {
+				if v := fn.Value(e.Value); v != nil {
+					v.Users = append(v.Users, inst)
+				}
+			}
+		}
+	}
+
+	alloc := allocateScalars(fn, nil, asm.R9)
+	spills, _ := colorSpilledScalars(alloc.intervals, alloc.registers)
+	if err := verifyScalarAllocation(alloc, spills, asm.R9); err != nil {
+		t.Fatalf("verifyScalarAllocation: %v", err)
+	}
+	independentLivenessOracle(t, fn, alloc)
+	for _, id := range []ValueID{p0, v1.ID, v2.ID, e1.ID, eOut.ID, tOut.ID} {
+		if alloc.registers[id] == 0 {
+			t.Fatalf("expected value %d in register with disjoint-block sharing, got regs=%+v intervals=%+v", id, alloc.registers, alloc.intervals)
+		}
+	}
+	if alloc.registers[e1.ID] != alloc.registers[v1.ID] && alloc.registers[e1.ID] != alloc.registers[v2.ID] {
+		t.Fatalf("expected e1 (%s) to share register with v1 (%s) or v2 (%s)", alloc.registers[e1.ID], alloc.registers[v1.ID], alloc.registers[v2.ID])
+	}
+	if alloc.registers[eOut.ID] != alloc.registers[v1.ID] && alloc.registers[eOut.ID] != alloc.registers[v2.ID] {
+		t.Fatalf("expected eOut (%s) to share register with v1 (%s) or v2 (%s)", alloc.registers[eOut.ID], alloc.registers[v1.ID], alloc.registers[v2.ID])
+	}
+}

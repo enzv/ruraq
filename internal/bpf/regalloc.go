@@ -598,26 +598,47 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 		}
 	}
 	hints := collectCopyHints(function, omitted)
+	// Restrict disjoint-block register sharing to acyclic CFGs where block
+	// liveness spans are exact and no back-edge can resurrect an expired value.
+	allowDisjointSharing := !hasControlFlowCycleIR(function.Blocks)
+	assigned := assignRegistersLinearScan(intervals, registers, hints, allowDisjointSharing)
+	return scalarAllocation{registers: assigned, intervals: intervals}
+}
+
+func assignRegistersLinearScan(intervals []liveInterval, registers []asm.Register, hints []copyHint, allowDisjointSharing bool) map[ValueID]asm.Register {
 	assigned := make(map[ValueID]asm.Register)
-	active := make([]liveInterval, 0, len(registers))
+	active := make([]liveInterval, 0, len(registers)*2)
 	for _, interval := range intervals {
 		if !interval.regAllowed {
 			continue
 		}
 		live := active[:0]
-		var usedMask uint16
 		for _, current := range active {
 			if current.end >= interval.start {
 				live = append(live, current)
-				usedMask |= regMaskBit(assigned[current.value])
 			}
 		}
 		active = live
+
+		var conflictCount [11]int
+		var singleVictimIdx [11]int
+		for i, current := range active {
+			reg := assigned[current.value]
+			interferes := true
+			if allowDisjointSharing {
+				interferes = intervalsInterfere(current, interval)
+			}
+			if interferes {
+				conflictCount[reg]++
+				singleVictimIdx[reg] = i
+			}
+		}
+
 		var freeMask uint16
 		var register asm.Register
 		for _, candidate := range registers {
-			bit := regMaskBit(candidate)
-			if usedMask&bit == 0 {
+			if conflictCount[candidate] == 0 {
+				bit := regMaskBit(candidate)
 				freeMask |= bit
 				if register == 0 {
 					register = candidate
@@ -628,29 +649,33 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			if pref, ok := preferredRegister(interval.value, hints, assigned, freeMask); ok {
 				register = pref
 			}
-		}
-		if register == 0 {
-			// Poletto-Sarkar farthest-end eviction: spill the active interval
-			// ending farthest in the future if it outlives the incoming one.
-			victimIdx := -1
-			for idx, current := range active {
-				if victimIdx < 0 || current.end > active[victimIdx].end {
-					victimIdx = idx
-				}
-			}
-			if victimIdx < 0 || active[victimIdx].end <= interval.end {
-				continue
-			}
-			register = assigned[active[victimIdx].value]
-			delete(assigned, active[victimIdx].value)
-			active[victimIdx] = interval
 			assigned[interval.value] = register
+			active = append(active, interval)
 			continue
 		}
+
+		// Eviction: spill only when a register has exactly one conflicting owner
+		// whose interval ends strictly later than the incoming candidate, leaving
+		// all non-conflicting co-owners of that register intact.
+		victimIdx := -1
+		for _, candidate := range registers {
+			if conflictCount[candidate] != 1 {
+				continue
+			}
+			idx := singleVictimIdx[candidate]
+			if victimIdx < 0 || active[idx].end > active[victimIdx].end {
+				victimIdx = idx
+			}
+		}
+		if victimIdx < 0 || active[victimIdx].end <= interval.end {
+			continue
+		}
+		register = assigned[active[victimIdx].value]
+		delete(assigned, active[victimIdx].value)
+		active[victimIdx] = interval
 		assigned[interval.value] = register
-		active = append(active, interval)
 	}
-	return scalarAllocation{registers: assigned, intervals: intervals}
+	return assigned
 }
 
 func lastInstructionPosition(block *BlockIR, positions map[*InstructionIR]int) (int, bool) {
@@ -1475,8 +1500,8 @@ func verifyScalarAllocation(alloc scalarAllocation, spills map[ValueID]int, rese
 				continue
 			}
 			if ra, okA := alloc.registers[a.value]; okA {
-				if rb, okB := alloc.registers[b.value]; okB && ra == rb {
-					return FormatError("regalloc: overlapping values %d and %d share %s", a.value, b.value, ra)
+				if rb, okB := alloc.registers[b.value]; okB && ra == rb && intervalsInterfere(a, b) {
+					return FormatError("regalloc: interfering values %d and %d share %s", a.value, b.value, ra)
 				}
 			}
 			if sa, okA := spills[a.value]; okA {
