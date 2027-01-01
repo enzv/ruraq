@@ -2079,3 +2079,205 @@ func TestRefineBytecodeStackLoadToLoadReuse(t *testing.T) {
 		}
 	})
 }
+
+func TestRefineBytecodeLocalScalarCopyPropagation(t *testing.T) {
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	initRegs[asm.R3] = isa.ScalarRegAttr()
+	initRegs[asm.R6] = isa.ScalarRegAttr()
+	opts := isa.VerifyOptions{}
+
+	runTwoRounds := func(t *testing.T, prog asm.Instructions, stack int16) asm.Instructions {
+		t.Helper()
+		cur := prog
+		for range 2 {
+			attrs, err := isa.AnalyzeAndVerifyWithOptions(cur, stack, initRegs, opts)
+			if err != nil {
+				t.Fatalf("verify failed: %v\n%s", err, cur)
+			}
+			next, changed := refineBytecodePass(cur, attrs, nil, nil, true)
+			cur = next
+			if !changed {
+				break
+			}
+		}
+		return cur
+	}
+
+	t.Run("CopyPropagatedAndDeadMoveEliminated", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R6),
+			asm.Mov.Imm(asm.R0, 10),
+			asm.Add.Reg(asm.R0, asm.R2),
+			asm.Return(),
+		}
+		opt := runTwoRounds(t, prog, 0)
+		for _, ins := range opt {
+			if ins.OpCode == asm.Mov.Op(asm.RegSource) && ins.Dst == asm.R2 {
+				t.Fatalf("dead scalar copy mov r2, r6 should have been dropped:\n%s", opt)
+			}
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R6], sOpt.Regs[asm.R6] = 33, 33
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 43 {
+			t.Fatalf("VM mismatch: orig=%d opt=%d", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("R0CopyTrackedProperly", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Imm(asm.R0, 19),
+			asm.Mov.Reg(asm.R2, asm.R0),
+			asm.Add.Reg(asm.R6, asm.R2),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Return(),
+		}
+		opt := runTwoRounds(t, prog, 0)
+		for _, ins := range opt {
+			if ins.OpCode == asm.Mov.Op(asm.RegSource) && ins.Dst == asm.R2 {
+				t.Fatalf("dead copy from R0 should be eliminated:\n%s", opt)
+			}
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R6], sOpt.Regs[asm.R6] = 5, 5
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 24 {
+			t.Fatalf("VM mismatch: orig=%d opt=%d", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("SourceClobberBlocksPropagation", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R6),
+			asm.Add.Imm(asm.R6, 100),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Add.Reg(asm.R0, asm.R2),
+			asm.Return(),
+		}
+		opt := runTwoRounds(t, prog, 0)
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R6], sOpt.Regs[asm.R6] = 7, 7
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 114 {
+			t.Fatalf("source clobber corrupted result: orig=%d opt=%d\n%s", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0], opt)
+		}
+	})
+
+	t.Run("Mov32NotPropagatedAs64BitCopy", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg32(asm.R2, asm.R6),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Add.Reg(asm.R0, asm.R2),
+			asm.Return(),
+		}
+		opt := runTwoRounds(t, prog, 0)
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R6], sOpt.Regs[asm.R6] = (1 << 40) | 9, (1 << 40) | 9
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 9 {
+			t.Fatalf("32-bit move wrongly propagated as 64-bit: orig=%#x opt=%#x\n%s", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0], opt)
+		}
+	})
+
+	t.Run("PointerCopyExcluded", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R1),
+			asm.LoadMem(asm.R0, asm.R2, 0, asm.Word),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if len(opt) != len(prog) || opt[1].Src != asm.R2 {
+			t.Fatalf("pointer copy should NOT be propagated:\n%s", opt)
+		}
+	})
+
+	t.Run("AddrSpaceCastOffsetNonZeroExcluded", func(t *testing.T) {
+		cast := asm.Mov.Reg(asm.R2, asm.R6)
+		cast.Offset = 1
+		prog := asm.Instructions{
+			cast,
+			asm.Mov.Imm(asm.R0, 1),
+			asm.Add.Reg(asm.R0, asm.R2),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if opt[2].Src != asm.R2 {
+			t.Fatalf("BPF_ADDR_SPACE_CAST (Offset!=0) must not be propagated:\n%s", opt)
+		}
+	})
+
+	t.Run("StoreValuePropagated", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R6),
+			asm.StoreMem(asm.R10, -8, asm.R2, asm.DWord),
+			asm.Ja.Label("read_back"),
+			asm.LoadMem(asm.R0, asm.R10, -8, asm.DWord).WithSymbol("read_back"),
+			asm.Return(),
+		}
+		opt := runTwoRounds(t, prog, 8)
+		for _, ins := range opt {
+			if ins.OpCode == asm.Mov.Op(asm.RegSource) && ins.Dst == asm.R2 {
+				t.Fatalf("dead copy feeding stack store should be dropped:\n%s", opt)
+			}
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		sOrig.Regs[asm.R6], sOpt.Regs[asm.R6] = 0x55aa, 0x55aa
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 0x55aa {
+			t.Fatalf("VM mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("LiveOutBranchOperandPreserved", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R6),
+			asm.JGT.Imm(asm.R2, 10, "hi"),
+			asm.Mov.Reg(asm.R0, asm.R2),
+			asm.Return(),
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("hi"),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if opt[1].Dst != asm.R2 {
+			t.Fatalf("live-out branch operand r2 must NOT be rewritten to r6:\n%s", opt)
+		}
+	})
+}

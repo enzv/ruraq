@@ -4607,12 +4607,45 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 	clearMapRefs := func() {
 		regMapRef = [11]string{}
 	}
+	var copySrc [11]asm.Register
+	var copyValid [11]bool
+	clearCopySrc := func() {
+		copyValid = [11]bool{}
+	}
+	invalidateCopyMask := func(mask uint16) {
+		if mask == 0 {
+			return
+		}
+		for r := asm.R0; r <= asm.R9; r++ {
+			if !copyValid[r] {
+				continue
+			}
+			if (mask&regMaskBit(r)) != 0 || (mask&regMaskBit(copySrc[r])) != 0 {
+				copyValid[r] = false
+			}
+		}
+	}
+	recordCopy := func(dst, src asm.Register) {
+		invalidateCopyMask(regMaskBit(dst))
+		if dst <= asm.R9 && src <= asm.R9 && dst != src {
+			if copyValid[src] {
+				src = copySrc[src]
+			}
+			if dst != src {
+				copySrc[dst] = src
+				copyValid[dst] = true
+			}
+		}
+	}
 	curStoreMayTouchStack := true
+	curMovCopyScalar := false
 
 	out := make(asm.Instructions, 0, n)
 	changed := false
 	pendingSym := ""
 	emit := func(inst asm.Instruction) {
+		movScalar := curMovCopyScalar
+		curMovCopyScalar = false
 		if pendingSym != "" {
 			if inst.Symbol() == "" {
 				inst = inst.WithSymbol(pendingSym)
@@ -4623,6 +4656,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		}
 		if inst.Symbol() != "" {
 			clearStackVals()
+			clearCopySrc()
 			mapCache.invalidateAll()
 			clearMapRefs()
 		}
@@ -4631,10 +4665,12 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		eff := currentBPF.Instructions.Effect(inst)
 		if eff.IsJump || eff.IsBranch || eff.IsExit || eff.IsAtomic {
 			clearStackVals()
+			clearCopySrc()
 			mapCache.invalidateAll()
 			clearMapRefs()
 		} else if eff.IsCall {
 			clearStackVals()
+			clearCopySrc()
 			if inst.IsBuiltinCall() {
 				fn := asm.BuiltinFunc(inst.Constant)
 				switch isa.ClassifyHelperEffect(fn) {
@@ -4678,9 +4714,15 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			if class == asm.ALU64Class && op.ALUOp() == asm.Mov && op.Source() == asm.RegSource && inst.Offset == 0 && inst.Dst <= asm.R10 && inst.Src <= asm.R10 {
 				regMapRef[inst.Dst] = regMapRef[inst.Src]
 				mapCache.transferReg(inst.Src, inst.Dst)
+				if movScalar && inst.Dst <= asm.R9 && inst.Src <= asm.R9 {
+					recordCopy(inst.Dst, inst.Src)
+				} else {
+					invalidateCopyMask(wm)
+				}
 			} else if class == asm.LdClass && inst.IsLoadFromMap() && inst.Reference() != "" && inst.Dst <= asm.R10 {
 				regMapRef[inst.Dst] = inst.Reference()
 				mapCache.clobberReg(inst.Dst)
+				invalidateCopyMask(wm)
 			} else {
 				for r := asm.R0; r <= asm.R10; r++ {
 					if wm&regMaskBit(r) != 0 {
@@ -4688,6 +4730,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 					}
 				}
 				mapCache.clobberMask(wm)
+				invalidateCopyMask(wm)
 			}
 		}
 		out = append(out, inst)
@@ -4717,6 +4760,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		inst := insns[i]
 		if inst.Symbol() != "" {
 			clearStackVals()
+			clearCopySrc()
 			mapCache.invalidateAll()
 			clearMapRefs()
 		}
@@ -4728,6 +4772,34 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			baseAttr := attrs[i].Regs[inst.Dst]
 			if baseAttr.Initialized && baseAttr.Class != VerifierStackPointer && baseAttr.Class != VerifierUnknownPointer {
 				curStoreMayTouchStack = false
+			}
+		}
+
+		// Local scalar MOV64_REG copy propagation: rewrite read-only scalar
+		// operands from a copied register back to its unchanged source within
+		// the same straight-line block, allowing subsequent DCE to drop dead
+		// copies. Excludes pointer copies, 32-bit moves, BPF_ADDR_SPACE_CAST,
+		// pinned/CO-RE instructions, calls, atomics, and live-out branch operands.
+		if !pinned(i) {
+			if inst.Reference() == "" {
+				switch {
+				case (class == asm.ALU64Class || class == asm.ALUClass) && op.Source() == asm.RegSource && inst.Offset == 0 &&
+					op.ALUOp() != asm.Neg && op.ALUOp() != asm.Swap && inst.Src <= asm.R9 && copyValid[inst.Src]:
+					inst.Src = copySrc[inst.Src]
+					changed = true
+				case class == asm.StXClass && op.Mode() == asm.MemMode && inst.Src <= asm.R9 && copyValid[inst.Src]:
+					inst.Src = copySrc[inst.Src]
+					changed = true
+				}
+			} else if eff.IsBranch && (class == asm.JumpClass || class == asm.Jump32Class) {
+				if inst.Dst <= asm.R9 && copyValid[inst.Dst] && attrs[i].LiveOutRegs&regMaskBit(inst.Dst) == 0 {
+					inst.Dst = copySrc[inst.Dst]
+					changed = true
+				}
+				if op.Source() == asm.RegSource && inst.Src <= asm.R9 && copyValid[inst.Src] && attrs[i].LiveOutRegs&regMaskBit(inst.Src) == 0 {
+					inst.Src = copySrc[inst.Src]
+					changed = true
+				}
 			}
 		}
 
@@ -4808,6 +4880,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 					if sym := inst.Symbol(); sym != "" {
 						rep = rep.WithSymbol(sym)
 					}
+					curMovCopyScalar = entry.fromLoad || (entry.reg <= asm.R9 && attrs[i].Regs[entry.reg].Initialized && attrs[i].Regs[entry.reg].Class == VerifierScalar)
 					emit(rep)
 					changed = true
 					continue
@@ -5001,6 +5074,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 				nextOp.Size() == asm.DWord && next.Offset == inst.Offset {
 				emit(inst)
 				if next.Dst != inst.Src {
+					curMovCopyScalar = inst.Src <= asm.R9 && attrs[i].Regs[inst.Src].Initialized && attrs[i].Regs[inst.Src].Class == VerifierScalar
 					emit(asm.Mov.Reg(next.Dst, inst.Src))
 				}
 				i++
@@ -5093,6 +5167,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 				if sym := inst.Symbol(); sym != "" {
 					rep = rep.WithSymbol(sym)
 				}
+				curMovCopyScalar = inst.Src <= asm.R9 && attrs[i].Regs[inst.Src].Initialized && attrs[i].Regs[inst.Src].Class == VerifierScalar
 				emit(rep)
 				i++
 				changed = true
@@ -5100,6 +5175,11 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			}
 		}
 
+		if class == asm.ALU64Class && op.ALUOp() == asm.Mov && op.Source() == asm.RegSource && inst.Offset == 0 &&
+			inst.Dst <= asm.R9 && inst.Src <= asm.R9 && !pinned(i) &&
+			attrs[i].Regs[inst.Src].Initialized && attrs[i].Regs[inst.Src].Class == VerifierScalar {
+			curMovCopyScalar = true
+		}
 		emit(inst)
 	}
 
