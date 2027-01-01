@@ -1462,40 +1462,83 @@ type MapDescriptor struct {
 
 // BuildBTFObjectSections encodes .BTF and .BTF.ext with a shared C-ABI name scope.
 func BuildBTFObjectSections(fns []Function, relos []CORERelocation, btfTypes []btf.Type, kfuncs []string, maps map[string]MapDescriptor, bo binary.ByteOrder, srcPkg string, extraKsyms ...[]KsymVar) ([]byte, []byte, map[string]uint32, error) {
-	seen, fnsByName := map[string]types.Type{}, make(map[string]*btf.Func, len(kfuncs))
-	objTypes := make([]btf.Type, 0, len(btfTypes))
-	for _, t := range btfTypes {
-		if fn, ok := t.(*btf.Func); ok {
-			fnsByName[fn.Name] = fn
-			if fn.Linkage == btf.ExternFunc && !slices.Contains(kfuncs, fn.Name) {
-				continue
-			}
-		}
-		objTypes = append(objTypes, t)
+	seen := map[string]types.Type{}
+	kfuncSet := make(map[string]bool, len(kfuncs))
+	for _, n := range kfuncs {
+		kfuncSet[n] = true
 	}
-	b, err := btf.NewBuilder(objTypes, &btf.BuilderOptions{Deduplicate: true})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	var req []string
+
+	var mapVars []btf.VarSecinfo
+	var mapSecSz uint32
 	if mNames := mapDescNames(maps); len(mNames) != 0 {
-		var mVars []btf.VarSecinfo
-		var secSz uint32
 		for _, n := range mNames {
 			mt, sz, err := btfMapDef(n, maps[n], srcPkg, seen)
 			if err != nil {
 				return nil, nil, nil, wrap("map "+n, err)
 			}
-			mVars, secSz = append(mVars, btf.VarSecinfo{Type: &btf.Var{Name: n, Type: mt, Linkage: btf.GlobalVar}, Offset: secSz, Size: sz}), secSz+sz
+			mapVars, mapSecSz = append(mapVars, btf.VarSecinfo{Type: &btf.Var{Name: n, Type: mt, Linkage: btf.GlobalVar}, Offset: mapSecSz, Size: sz}), mapSecSz+sz
 		}
-		if _, err := b.Add(&btf.Datasec{Name: ".maps", Size: secSz, Vars: mVars}); err != nil {
-			return nil, nil, nil, wrap(".maps", err)
-		}
-		req = append(req, ".maps")
 	}
+
 	var ksymVars []KsymVar
 	for _, batch := range extraKsyms {
 		ksymVars = append(ksymVars, batch...)
+	}
+
+	objTypes := make([]btf.Type, 0, len(btfTypes))
+	var externCandidates []*btf.Func
+	for _, t := range btfTypes {
+		if fn, ok := t.(*btf.Func); ok && fn.Linkage == btf.ExternFunc {
+			if kfuncSet[fn.Name] {
+				externCandidates = append(externCandidates, fn)
+			}
+			continue
+		}
+		objTypes = append(objTypes, t)
+	}
+
+	// Collect named structs/unions with concrete layouts referenced by non-extern
+	// roots (CO-RE relocations, maps, ksym vars, function metadata, local types)
+	// so kfunc extern pruning never strips a type shared with CO-RE or map layouts.
+	preservedStructs := map[string]*btf.Struct{}
+	preservedUnions := map[string]*btf.Union{}
+	collectVisited := map[btf.Type]bool{}
+	for _, t := range objTypes {
+		collectPreservedComposites(t, collectVisited, preservedStructs, preservedUnions)
+	}
+	for _, mv := range mapVars {
+		collectPreservedComposites(mv.Type, collectVisited, preservedStructs, preservedUnions)
+	}
+	for _, kv := range ksymVars {
+		collectPreservedComposites(kv.Type, collectVisited, preservedStructs, preservedUnions)
+	}
+	for _, fn := range fns {
+		if len(fn.Instructions) != 0 {
+			if meta := btf.FuncMetadata(&fn.Instructions[0]); meta != nil {
+				collectPreservedComposites(meta, collectVisited, preservedStructs, preservedUnions)
+			}
+		}
+	}
+	for _, r := range relos {
+		collectPreservedComposites(r.TargetType, collectVisited, preservedStructs, preservedUnions)
+	}
+
+	fnsByName := make(map[string]*btf.Func, len(kfuncs))
+	for _, fn := range externCandidates {
+		pruned := pruneExternFuncBTF(fn, preservedStructs, preservedUnions)
+		fnsByName[fn.Name] = selectPreferredExternFunc(fnsByName[fn.Name], pruned)
+	}
+
+	b, err := btf.NewBuilder(objTypes, &btf.BuilderOptions{Deduplicate: true})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var req []string
+	if len(mapVars) != 0 {
+		if _, err := b.Add(&btf.Datasec{Name: ".maps", Size: mapSecSz, Vars: mapVars}); err != nil {
+			return nil, nil, nil, wrap(".maps", err)
+		}
+		req = append(req, ".maps")
 	}
 	if len(kfuncs) != 0 || len(ksymVars) != 0 {
 		kVars := make([]btf.VarSecinfo, 0, len(kfuncs)+len(ksymVars))
@@ -1880,4 +1923,285 @@ func encBTFInfo(recSz uint32, secs map[string][][]uint32, strOff map[string]uint
 		}
 	}
 	return data
+}
+
+// collectPreservedComposites walks t and records every named struct/union with
+// concrete layout (members or non-zero size) reachable from non-extern roots.
+func collectPreservedComposites(t btf.Type, visited map[btf.Type]bool, structs map[string]*btf.Struct, unions map[string]*btf.Union) {
+	if t == nil || visited[t] {
+		return
+	}
+	visited[t] = true
+	switch v := t.(type) {
+	case *btf.Pointer:
+		collectPreservedComposites(v.Target, visited, structs, unions)
+	case *btf.Const:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.Volatile:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.Restrict:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.Typedef:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.TypeTag:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.Array:
+		collectPreservedComposites(v.Index, visited, structs, unions)
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.Struct:
+		if v.Name != "" && (len(v.Members) > 0 || v.Size > 0) {
+			prev := structs[v.Name]
+			if prev == nil || len(v.Members) > len(prev.Members) || (len(v.Members) == len(prev.Members) && v.Size > prev.Size) {
+				structs[v.Name] = v
+			}
+		}
+		for _, m := range v.Members {
+			collectPreservedComposites(m.Type, visited, structs, unions)
+		}
+	case *btf.Union:
+		if v.Name != "" && (len(v.Members) > 0 || v.Size > 0) {
+			prev := unions[v.Name]
+			if prev == nil || len(v.Members) > len(prev.Members) || (len(v.Members) == len(prev.Members) && v.Size > prev.Size) {
+				unions[v.Name] = v
+			}
+		}
+		for _, m := range v.Members {
+			collectPreservedComposites(m.Type, visited, structs, unions)
+		}
+	case *btf.Func:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.FuncProto:
+		collectPreservedComposites(v.Return, visited, structs, unions)
+		for _, p := range v.Params {
+			collectPreservedComposites(p.Type, visited, structs, unions)
+		}
+	case *btf.Var:
+		collectPreservedComposites(v.Type, visited, structs, unions)
+	case *btf.Datasec:
+		for _, vsi := range v.Vars {
+			collectPreservedComposites(vsi.Type, visited, structs, unions)
+		}
+	}
+}
+
+// pruneExternFuncBTF returns a CO-RE/kfunc-compatible clone of fn whose
+// pointer-referenced named structs/unions are replaced by opaque stubs unless
+// preserved by another root (such as CO-RE relocations or map definitions).
+// Value-passed structs/unions, arrays, enums, qualifiers, tags, and param names
+// are preserved verbatim.
+func pruneExternFuncBTF(fn *btf.Func, preservedStructs map[string]*btf.Struct, preservedUnions map[string]*btf.Union) *btf.Func {
+	if fn == nil {
+		return nil
+	}
+	type memoKey struct {
+		t            btf.Type
+		underPointer bool
+	}
+	memo := make(map[memoKey]btf.Type)
+	var prune func(t btf.Type, underPointer bool) btf.Type
+	prune = func(t btf.Type, underPointer bool) btf.Type {
+		if t == nil {
+			return nil
+		}
+		k := memoKey{t: t, underPointer: underPointer}
+		if cached, ok := memo[k]; ok {
+			return cached
+		}
+		switch v := t.(type) {
+		case *btf.FuncProto:
+			cp := &btf.FuncProto{
+				Return: prune(v.Return, false),
+				Params: make([]btf.FuncParam, len(v.Params)),
+			}
+			memo[k] = cp
+			for i, p := range v.Params {
+				cp.Params[i] = btf.FuncParam{
+					Name: p.Name,
+					Type: prune(p.Type, false),
+				}
+			}
+			return cp
+		case *btf.Pointer:
+			cp := &btf.Pointer{}
+			memo[k] = cp
+			cp.Target = prune(v.Target, true)
+			return cp
+		case *btf.Const:
+			cp := &btf.Const{}
+			memo[k] = cp
+			cp.Type = prune(v.Type, underPointer)
+			return cp
+		case *btf.Volatile:
+			cp := &btf.Volatile{}
+			memo[k] = cp
+			cp.Type = prune(v.Type, underPointer)
+			return cp
+		case *btf.Restrict:
+			cp := &btf.Restrict{}
+			memo[k] = cp
+			cp.Type = prune(v.Type, underPointer)
+			return cp
+		case *btf.TypeTag:
+			cp := &btf.TypeTag{Value: v.Value}
+			memo[k] = cp
+			cp.Type = prune(v.Type, underPointer)
+			return cp
+		case *btf.Typedef:
+			cp := &btf.Typedef{Name: v.Name, Tags: slices.Clone(v.Tags)}
+			memo[k] = cp
+			cp.Type = prune(v.Type, underPointer)
+			return cp
+		case *btf.Struct:
+			if underPointer && v.Name != "" {
+				if full, ok := preservedStructs[v.Name]; ok {
+					memo[k] = full
+					return full
+				}
+				stub := &btf.Struct{Name: v.Name, Tags: slices.Clone(v.Tags)}
+				memo[k] = stub
+				return stub
+			}
+			memo[k] = v
+			return v
+		case *btf.Union:
+			if underPointer && v.Name != "" {
+				if full, ok := preservedUnions[v.Name]; ok {
+					memo[k] = full
+					return full
+				}
+				stub := &btf.Union{Name: v.Name, Tags: slices.Clone(v.Tags)}
+				memo[k] = stub
+				return stub
+			}
+			memo[k] = v
+			return v
+		default:
+			memo[k] = t
+			return t
+		}
+	}
+	var paramTags [][]string
+	if len(fn.ParamTags) > 0 {
+		paramTags = make([][]string, len(fn.ParamTags))
+		for i, pt := range fn.ParamTags {
+			paramTags[i] = slices.Clone(pt)
+		}
+	}
+	return &btf.Func{
+		Name:      fn.Name,
+		Linkage:   fn.Linkage,
+		Type:      prune(fn.Type, false),
+		Tags:      slices.Clone(fn.Tags),
+		ParamTags: paramTags,
+	}
+}
+
+// CountBTFReachableTypes counts distinct BTF type nodes reachable from root.
+func CountBTFReachableTypes(root btf.Type) int {
+	visited := make(map[btf.Type]bool)
+	var walk func(t btf.Type)
+	walk = func(t btf.Type) {
+		if t == nil || visited[t] {
+			return
+		}
+		visited[t] = true
+		switch v := t.(type) {
+		case *btf.Pointer:
+			walk(v.Target)
+		case *btf.Const:
+			walk(v.Type)
+		case *btf.Volatile:
+			walk(v.Type)
+		case *btf.Restrict:
+			walk(v.Type)
+		case *btf.Typedef:
+			walk(v.Type)
+		case *btf.TypeTag:
+			walk(v.Type)
+		case *btf.Array:
+			walk(v.Index)
+			walk(v.Type)
+		case *btf.Struct:
+			for _, m := range v.Members {
+				walk(m.Type)
+			}
+		case *btf.Union:
+			for _, m := range v.Members {
+				walk(m.Type)
+			}
+		case *btf.Func:
+			walk(v.Type)
+		case *btf.FuncProto:
+			walk(v.Return)
+			for _, p := range v.Params {
+				walk(p.Type)
+			}
+		case *btf.Var:
+			walk(v.Type)
+		case *btf.Datasec:
+			for _, vsi := range v.Vars {
+				walk(vsi.Type)
+			}
+		}
+	}
+	walk(root)
+	return len(visited)
+}
+
+func externFuncTagWeight(fn *btf.Func) int {
+	w := len(fn.Tags)
+	for _, pt := range fn.ParamTags {
+		w += len(pt)
+	}
+	return w
+}
+
+func canonicalExternFuncKey(fn *btf.Func) string {
+	var b strings.Builder
+	b.WriteString(fn.Name)
+	b.WriteByte('(')
+	if fp, ok := fn.Type.(*btf.FuncProto); ok {
+		for i, p := range fp.Params {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(p.Name)
+			b.WriteByte(':')
+			if p.Type != nil {
+				fmt.Fprintf(&b, "%T:%s", p.Type, p.Type.TypeName())
+			}
+		}
+		b.WriteString(")->")
+		if fp.Return != nil {
+			fmt.Fprintf(&b, "%T:%s", fp.Return, fp.Return.TypeName())
+		}
+	}
+	return b.String()
+}
+
+// selectPreferredExternFunc deterministically chooses between two extern kfunc
+// prototypes independent of arrival order.
+func selectPreferredExternFunc(a, b *btf.Func) *btf.Func {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	if wa, wb := externFuncTagWeight(a), externFuncTagWeight(b); wa != wb {
+		if wa > wb {
+			return a
+		}
+		return b
+	}
+	if ca, cb := CountBTFReachableTypes(a), CountBTFReachableTypes(b); ca != cb {
+		if ca < cb {
+			return a
+		}
+		return b
+	}
+	if canonicalExternFuncKey(a) <= canonicalExternFuncKey(b) {
+		return a
+	}
+	return b
 }

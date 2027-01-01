@@ -1001,3 +1001,199 @@ func TestGlobalSubprogArgTagsAndPercpuKptr(t *testing.T) {
 		t.Fatalf("UptrType target = %#v, want TypeTag(uptr)", uPtr.Target)
 	}
 }
+
+func TestBuildBTFObjectSectionsPrunesAndDeduplicatesExternKfuncs(t *testing.T) {
+	u32 := btfInt("u32", 4, 0)
+	s32 := btfInt("int", 4, btf.Signed)
+
+	// Build a deep kernel-like transitive graph behind struct bpf_ksock *
+	// (including a recursive struct node -> node * cycle).
+	recNode := &btf.Struct{Name: "recursive_node", Size: 8}
+	recNode.Members = []btf.Member{{Name: "next", Type: btfPtr(recNode)}}
+	deepNet := &btf.Struct{Name: "net", Size: 16, Members: []btf.Member{
+		{Name: "head", Type: btfPtr(recNode)},
+		{Name: "count", Type: u32, Offset: 64},
+	}}
+	fullKsock := &btf.Struct{Name: "bpf_ksock", Size: 16, Members: []btf.Member{
+		{Name: "net", Type: btfPtr(deepNet)},
+		{Name: "flags", Type: u32, Offset: 64},
+	}}
+	fullAddrUnion := &btf.Union{Name: "bpf_ksock_addr", Size: 16, Members: []btf.Member{
+		{Name: "v4", Type: u32},
+		{Name: "raw", Type: btfInt("u64", 8, 0)},
+	}}
+	byValUnion := &btf.Union{Name: "val_union", Size: 8, Members: []btf.Member{
+		{Name: "a", Type: s32},
+		{Name: "b", Type: btfInt("u64", 8, 0)},
+	}}
+	sharedTask := &btf.Struct{Name: "task_struct", Size: 16, Members: []btf.Member{
+		{Name: "pid", Type: s32},
+		{Name: "tgid", Type: s32, Offset: 32},
+	}}
+
+	fullKsockSend := &btf.Func{
+		Name:    "bpf_ksock_send",
+		Linkage: btf.ExternFunc,
+		Tags:    []string{"bpf_kfunc"},
+		Type: &btf.FuncProto{
+			Return: s32,
+			Params: []btf.FuncParam{
+				{Name: "ks", Type: btfPtr(fullKsock)},
+				{Name: "addr", Type: btfPtr(&btf.Const{Type: fullAddrUnion})},
+				{Name: "data__sz", Type: u32},
+			},
+		},
+		ParamTags: [][]string{{"trusted"}, nil, nil},
+	}
+	opaqueKsockSend := &btf.Func{
+		Name:    "bpf_ksock_send",
+		Linkage: btf.ExternFunc,
+		Type: &btf.FuncProto{
+			Return: s32,
+			Params: []btf.FuncParam{
+				{Name: "ks", Type: btfPtr(&btf.Struct{Name: "bpf_ksock"})},
+				{Name: "addr", Type: btfPtr(&btf.Const{Type: &btf.Union{Name: "bpf_ksock_addr"}})},
+				{Name: "data__sz", Type: u32},
+			},
+		},
+	}
+	valAndTaskKfunc := &btf.Func{
+		Name:    "bpf_task_helper",
+		Linkage: btf.ExternFunc,
+		Type: &btf.FuncProto{
+			Return: s32,
+			Params: []btf.FuncParam{
+				{Name: "t", Type: btfPtr(sharedTask)},
+				{Name: "u", Type: byValUnion}, // passed by value: must keep full layout
+			},
+		},
+	}
+
+	entryFn := Function{
+		Name:    "entry",
+		Section: "lsm.s/socket_bind",
+		Source:  SourceLocation{FileName: "test.go", Line: "func entry()", LineCol: 1 << 10},
+		Instructions: asm.Instructions{
+			asm.Mov.Imm(asm.R0, 0).WithSymbol("entry"),
+			asm.Return(),
+		},
+	}
+	relos := []CORERelocation{{
+		Symbol:     "entry",
+		TargetType: sharedTask,
+		Accessor:   "0:0",
+		Kind:       0,
+	}}
+	// Map with a kptr field to verify kptr TypeTag survives intact.
+	kptrVal := &btf.Struct{Name: "sock_slot", Size: 8, Members: []btf.Member{
+		{Name: "conn", Type: btfPtr(&btf.TypeTag{Value: "kptr", Type: &btf.Struct{Name: "bpf_ksock"}})},
+	}}
+	maps := map[string]MapDescriptor{
+		"sockets": {
+			Kind:       ebpf.Array,
+			MaxEntries: 1,
+			KeyBTF:     u32,
+			ValueBTF:   kptrVal,
+		},
+	}
+	kfuncs := []string{"bpf_ksock_send", "bpf_task_helper"}
+
+	// 1. Reversed arrival order ([full, opaque] vs [opaque, full]) must produce
+	// byte-for-byte identical .BTF output.
+	btfAB, _, _, err := BuildBTFObjectSections([]Function{entryFn}, relos, []btf.Type{fullKsockSend, opaqueKsockSend, valAndTaskKfunc}, kfuncs, maps, binary.LittleEndian, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("BuildBTFObjectSections(full, opaque): %v", err)
+	}
+	btfBA, _, _, err := BuildBTFObjectSections([]Function{entryFn}, relos, []btf.Type{opaqueKsockSend, fullKsockSend, valAndTaskKfunc}, kfuncs, maps, binary.LittleEndian, "ruraq.dev")
+	if err != nil {
+		t.Fatalf("BuildBTFObjectSections(opaque, full): %v", err)
+	}
+	if !bytes.Equal(btfAB, btfBA) {
+		t.Fatalf("BTF output depended on extern arrival order: len %d vs %d", len(btfAB), len(btfBA))
+	}
+
+	spec, err := btf.LoadSpecFromReader(bytes.NewReader(btfAB))
+	if err != nil {
+		t.Fatalf("LoadSpecFromReader: %v", err)
+	}
+
+	// 2. Transitive kernel types behind bpf_ksock* (net, recursive_node) must NOT appear.
+	var leakedNet *btf.Struct
+	if err := spec.TypeByName("net", &leakedNet); err == nil {
+		t.Fatalf("transitive kernel struct net leaked into .BTF")
+	}
+	var leakedNode *btf.Struct
+	if err := spec.TypeByName("recursive_node", &leakedNode); err == nil {
+		t.Fatalf("transitive recursive_node leaked into .BTF")
+	}
+
+	// 3. Exactly one bpf_ksock_send extern func, compatible with the full kernel
+	// prototype and preserving tags + param tags + param names.
+	var sendFn *btf.Func
+	if err := spec.TypeByName("bpf_ksock_send", &sendFn); err != nil {
+		t.Fatalf("missing bpf_ksock_send: %v", err)
+	}
+	if err := btf.CheckTypeCompatibility(sendFn.Type, fullKsockSend.Type); err != nil {
+		t.Fatalf("pruned bpf_ksock_send incompatible with full kernel proto: %v", err)
+	}
+	if !slices.Equal(sendFn.Tags, []string{"bpf_kfunc"}) || len(sendFn.ParamTags) != 3 || !slices.Equal(sendFn.ParamTags[0], []string{"trusted"}) {
+		t.Fatalf("tags/paramTags lost on bpf_ksock_send: tags=%v paramTags=%v", sendFn.Tags, sendFn.ParamTags)
+	}
+	sendProto := sendFn.Type.(*btf.FuncProto)
+	if sendProto.Params[2].Name != "data__sz" {
+		t.Fatalf("param name = %q, want data__sz", sendProto.Params[2].Name)
+	}
+	// Verify zero duplicate bpf_ksock_send declarations exist anywhere in the spec.
+	sendCount := 0
+	for typ, iterErr := range spec.All() {
+		if iterErr != nil {
+			t.Fatal(iterErr)
+		}
+		if fn, ok := typ.(*btf.Func); ok && fn.Name == "bpf_ksock_send" {
+			sendCount++
+		}
+	}
+	if sendCount != 1 {
+		t.Fatalf("found %d bpf_ksock_send BTF entries, want 1", sendCount)
+	}
+
+	// 4. Shared CO-RE type (task_struct) must keep its full layout (pid/tgid members).
+	var decTask *btf.Struct
+	if err := spec.TypeByName("task_struct", &decTask); err != nil {
+		t.Fatalf("missing shared CO-RE task_struct: %v", err)
+	}
+	if len(decTask.Members) != 2 || decTask.Size != 16 {
+		t.Fatalf("shared CO-RE task_struct was pruned: size=%d members=%d", decTask.Size, len(decTask.Members))
+	}
+
+	// 5. Value-passed union (val_union) must keep its full layout, while
+	// pointer-referenced union (bpf_ksock_addr) is pruned to an empty union stub.
+	var decValUnion *btf.Union
+	if err := spec.TypeByName("val_union", &decValUnion); err != nil {
+		t.Fatalf("missing by-value union val_union: %v", err)
+	}
+	if len(decValUnion.Members) != 2 || decValUnion.Size != 8 {
+		t.Fatalf("by-value union was pruned: size=%d members=%d", decValUnion.Size, len(decValUnion.Members))
+	}
+	var decAddrUnion *btf.Union
+	if err := spec.TypeByName("bpf_ksock_addr", &decAddrUnion); err != nil {
+		t.Fatalf("missing pointer-referenced union bpf_ksock_addr: %v", err)
+	}
+	if len(decAddrUnion.Members) != 0 {
+		t.Fatalf("pointer-referenced bpf_ksock_addr not pruned: members=%d", len(decAddrUnion.Members))
+	}
+
+	// 6. kptr TypeTag in map value must remain intact.
+	var decSlot *btf.Struct
+	if err := spec.TypeByName("sock_slot", &decSlot); err != nil {
+		t.Fatalf("missing map value struct sock_slot: %v", err)
+	}
+	ptr, ok := decSlot.Members[0].Type.(*btf.Pointer)
+	if !ok {
+		t.Fatalf("sock_slot.conn = %T, want *btf.Pointer", decSlot.Members[0].Type)
+	}
+	tt, ok := ptr.Target.(*btf.TypeTag)
+	if !ok || tt.Value != "kptr" {
+		t.Fatalf("sock_slot.conn target = %#v, want TypeTag(kptr)", ptr.Target)
+	}
+}
