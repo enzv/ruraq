@@ -30,24 +30,117 @@ func TestNormalizeElidesOnlyCurrentCanonicalRegisterValues(t *testing.T) {
 	if len(b.code) != 0 {
 		t.Fatalf("canonical value emitted %d instructions, want none", len(b.code))
 	}
-	if b.metrics.normalizationRequests != 1 || b.metrics.normalizationElided != 2 {
-		t.Fatalf("metrics after elision = %+v, want one request and two elided instructions", b.metrics)
+	if b.metrics.normalizationRequests != 1 || b.metrics.normalizationElided != 1 {
+		t.Fatalf("metrics after elision = %+v, want one request and one elided instruction", b.metrics)
 	}
 
 	b.emit(asm.Mov.Imm(asm.R0, 0x100))
 	b.normalize(asm.R0, type_)
-	if got, want := len(b.code), 3; got != want {
+	if got, want := len(b.code), 2; got != want {
 		t.Fatalf("instructions after register write = %d, want %d", got, want)
 	}
-	if b.metrics.normalizations != 1 || b.metrics.normalizationInstructions != 2 {
-		t.Fatalf("metrics after register write = %+v, want one normalization of two instructions", b.metrics)
+	if b.metrics.normalizations != 1 || b.metrics.normalizationInstructions != 1 {
+		t.Fatalf("metrics after register write = %+v, want one normalization of one instruction", b.metrics)
 	}
 
 	b.rememberCanonical(asm.R0, type_)
 	b.mark("join")
 	b.normalize(asm.R0, type_)
-	if got, want := len(b.code), 5; got != want {
+	if got, want := len(b.code), 3; got != want {
 		t.Fatalf("instructions after control-flow join = %d, want %d", got, want)
+	}
+}
+
+func TestEmitScalarLoadAndNormalizeCanonicalWidths(t *testing.T) {
+	// Unsigned narrow loads (uint8/uint16/uint32) already zero-extend and must
+	// not emit redundant normalization instructions; bool and signed types must.
+	loadCases := []struct {
+		name      string
+		typ       types.Type
+		wantInsns int
+		storeVal  uint64
+		wantR0    uint64
+	}{
+		{"uint8", types.Typ[types.Uint8], 1, 0xff, 0xff},
+		{"uint16", types.Typ[types.Uint16], 1, 0xbeef, 0xbeef},
+		{"uint32", types.Typ[types.Uint32], 1, 0xdeadbeef, 0xdeadbeef},
+		{"uint64", types.Typ[types.Uint64], 1, 0x123456789abcdef0, 0x123456789abcdef0},
+		{"bool_noncanonical_mem", types.Typ[types.Bool], 2, 0x03, 0x01},
+		{"bool_even_mem", types.Typ[types.Bool], 2, 0x02, 0x00},
+		{"int8_neg", types.Typ[types.Int8], 3, 0xfe, ^uint64(1)},
+		{"int16_neg", types.Typ[types.Int16], 3, 0x8000, 0xffffffffffff8000},
+		{"int32_neg", types.Typ[types.Int32], 3, 0x80000000, 0xffffffff80000000},
+	}
+	for _, tc := range loadCases {
+		t.Run("load_"+tc.name, func(t *testing.T) {
+			var b backend
+			b.sizes = types.SizesFor("gc", "amd64")
+			b.allowCanonicalElision = true
+			b.symbolAliases = make(map[string]string)
+			b.emitScalarLoad(asm.R0, asm.R10, -8, tc.typ)
+			if len(b.code) != tc.wantInsns {
+				t.Fatalf("emitScalarLoad(%s) emitted %d insns (%v), want %d", tc.name, len(b.code), b.code, tc.wantInsns)
+			}
+			// A subsequent normalize of the same type must elide (canonical recorded).
+			before := len(b.code)
+			b.normalize(asm.R0, tc.typ)
+			if len(b.code) != before {
+				t.Fatalf("subsequent normalize(%s) emitted %d extra insns, want 0", tc.name, len(b.code)-before)
+			}
+			prog := append(asm.Instructions(nil), b.code...)
+			prog = append(prog, asm.Return())
+			var st isa.VMState
+			st.Regs[asm.R10] = isa.MaxStackBytes
+			for i := range 8 {
+				st.Stack[isa.MaxStackBytes-8+i] = byte(tc.storeVal >> (8 * i))
+			}
+			if err := isa.Interpret(prog, &st, 32); err != nil {
+				t.Fatalf("interpret(%s): %v", tc.name, err)
+			}
+			if st.Regs[asm.R0] != tc.wantR0 {
+				t.Fatalf("load(%s): R0 = %#x, want %#x", tc.name, st.Regs[asm.R0], tc.wantR0)
+			}
+		})
+	}
+
+	// Verify normalize() without leading Mov.Reg32 produces exact 64-bit results
+	// even when input has dirty high bits (bits 32..63 set).
+	normCases := []struct {
+		name      string
+		typ       types.Type
+		wantInsns int
+		in        uint64
+		want      uint64
+	}{
+		{"bool_dirty_hi", types.Typ[types.Bool], 1, 0xffffffff000000ff, 1},
+		{"uint8_dirty_hi", types.Typ[types.Uint8], 1, 0xffffffff123456ab, 0xab},
+		{"uint16_dirty_hi", types.Typ[types.Uint16], 1, 0xffffffff1234abcd, 0xabcd},
+		{"uint32_dirty_hi", types.Typ[types.Uint32], 1, 0xffffffff87654321, 0x87654321},
+		{"int8_dirty_hi_neg", types.Typ[types.Int8], 2, 0x1234567800000080, 0xffffffffffffff80},
+		{"int8_dirty_hi_pos", types.Typ[types.Int8], 2, 0xffffffffffffff7f, 0x7f},
+		{"int16_dirty_hi_neg", types.Typ[types.Int16], 2, 0x1234567800008001, 0xffffffffffff8001},
+		{"int32_dirty_hi_neg", types.Typ[types.Int32], 2, 0x0000000080000001, 0xffffffff80000001},
+		{"int32_dirty_hi_pos", types.Typ[types.Int32], 2, 0xffffffff7fffffff, 0x7fffffff},
+	}
+	for _, tc := range normCases {
+		t.Run("norm_"+tc.name, func(t *testing.T) {
+			var b backend
+			b.symbolAliases = make(map[string]string)
+			b.normalize(asm.R0, tc.typ)
+			if len(b.code) != tc.wantInsns {
+				t.Fatalf("normalize(%s) emitted %d insns (%v), want %d", tc.name, len(b.code), b.code, tc.wantInsns)
+			}
+			prog := append(asm.Instructions(nil), b.code...)
+			prog = append(prog, asm.Return())
+			var st isa.VMState
+			st.Regs[asm.R0] = tc.in
+			if err := isa.Interpret(prog, &st, 32); err != nil {
+				t.Fatalf("interpret(%s): %v", tc.name, err)
+			}
+			if st.Regs[asm.R0] != tc.want {
+				t.Fatalf("normalize(%s, %#x) = %#x, want %#x", tc.name, tc.in, st.Regs[asm.R0], tc.want)
+			}
+		})
 	}
 }
 

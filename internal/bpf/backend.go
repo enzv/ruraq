@@ -7593,6 +7593,12 @@ func (b *backend) emitScalarLoad(dst, base asm.Register, off int16, typ types.Ty
 		return
 	}
 	b.emit(asm.LoadMem(dst, base, off, sz))
+	// Unsigned narrow LoadMem (LDXB/LDXH/LDXW) already zero-extends into 64 bits.
+	// Keep normalize for bool (memory byte may have bits 1..7 set) and signed types.
+	if !isSigned(typ) && !isBool(typ) && sz != asm.DWord {
+		b.rememberCanonical(dst, typ)
+		return
+	}
 	b.normalize(dst, typ)
 }
 
@@ -7631,13 +7637,16 @@ func (b *backend) normalize(register asm.Register, typ types.Type) {
 		b.setCanonical(register, representation)
 		return
 	}
-	b.emit(asm.Mov.Reg32(register, register))
 	if isSigned(typ) {
+		// LSh by 64-width (>= 32) discards bits 32..63 without needing a prior Mov.Reg32.
 		shift := int32(64 - width)
 		b.emit(asm.LSh.Imm(register, shift), asm.ArSh.Imm(register, shift))
 	} else if width < 32 {
+		// And.Imm32 already zeroes bits 32..63 as well as bits width..31.
 		mask := int32((uint64(1) << width) - 1)
 		b.emit(asm.And.Imm32(register, mask))
+	} else {
+		b.emit(asm.Mov.Reg32(register, register))
 	}
 	if b.collectMetrics {
 		b.metrics.normalizations++
@@ -7648,9 +7657,6 @@ func (b *backend) normalize(register asm.Register, typ types.Type) {
 
 func normalizationInstructionCount(representation scalarRepresentation) int {
 	if representation.signed {
-		return 3
-	}
-	if representation.width < 32 {
 		return 2
 	}
 	return 1
