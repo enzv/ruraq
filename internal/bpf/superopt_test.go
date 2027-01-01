@@ -1681,3 +1681,134 @@ func TestSuperoptOrderDistinguishesVariants(t *testing.T) {
 		t.Fatalf("expected rolled-back epso step with coherent attrs: diag=%+v", fbDiag)
 	}
 }
+
+func TestStackDSEDerivedFrameBase(t *testing.T) {
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	initRegs[asm.R3] = isa.ScalarRegAttr()
+	opts := isa.VerifyOptions{}
+
+	// 1. Dead store via derived stack pointer (R2 = R10 - 16) must be elided.
+	t.Run("DerivedStackDeadStoreElided", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -16),
+			asm.StoreImm(asm.R2, 0, 0x11, asm.DWord), // overwritten below
+			asm.StoreImm(asm.R2, 0, 0x22, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R10, -16, asm.DWord),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, changed := refineBytecodePass(prog, attrs, nil, nil, true)
+		if !changed {
+			t.Fatalf("expected dead derived-stack store to be elided")
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != 0x22 || sOpt.Regs[asm.R0] != 0x22 {
+			t.Fatalf("R0 mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+		stores := 0
+		for _, ins := range opt {
+			if ins.OpCode.Class() == asm.StClass {
+				stores++
+			}
+		}
+		if stores != 1 {
+			t.Fatalf("got %d stores after DSE, want 1", stores)
+		}
+	})
+
+	// 2. Partial overlap: 8-byte store followed by 4-byte overwrite leaves upper
+	// 4 bytes live and MUST NOT be elided.
+	t.Run("PartialOverlapPreserved", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -16),
+			asm.StoreImm(asm.R2, 0, -1, asm.DWord),
+			asm.StoreImm(asm.R2, 0, 0x1234, asm.Word),
+			asm.LoadMem(asm.R0, asm.R10, -12, asm.Word),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 0xffffffff {
+			t.Fatalf("partial overlap corrupted: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	// 3. Derived stack store read in one branch successor must be preserved.
+	t.Run("LiveInSuccessorPreserved", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -16),
+			asm.StoreImm(asm.R2, 0, 0x77, asm.DWord),
+			asm.JEq.Imm(asm.R3, 0, "use_slot"),
+			asm.Mov.Imm(asm.R0, 1),
+			asm.Return(),
+			asm.LoadMem(asm.R0, asm.R10, -16, asm.DWord).WithSymbol("use_slot"),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		var sOpt isa.VMState
+		sOpt.Regs[asm.R10] = isa.MaxStackBytes
+		sOpt.Regs[asm.R3] = 0
+		if err := isa.Interpret(opt, &sOpt, 32); err != nil {
+			t.Fatal(err)
+		}
+		if sOpt.Regs[asm.R0] != 0x77 {
+			t.Fatalf("live successor store dropped: R0=%#x, want 0x77", sOpt.Regs[asm.R0])
+		}
+	})
+
+	// 4. Derived stack store whose pointer escapes into a helper call must be preserved.
+	t.Run("EscapedToHelperPreserved", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -16),
+			asm.StoreImm(asm.R2, 0, 0x55, asm.DWord),
+			asm.Mov.Reg(asm.R1, asm.R2),
+			asm.Mov.Imm(asm.R2, 8),
+			asm.FnTracePrintk.Call(),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		hasStore := false
+		for _, ins := range opt {
+			if ins.OpCode.Class() == asm.StClass {
+				hasStore = true
+			}
+		}
+		if !hasStore {
+			t.Fatalf("stack store escaping into helper call was wrongly dropped")
+		}
+	})
+}

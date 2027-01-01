@@ -4596,11 +4596,24 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			}
 		}
 
-		// Stack Dead Store Elimination (DSE) via backward stackLiveMask.
-		if canDrop(i) && (class == asm.StClass || (class == asm.StXClass && op.Mode() == asm.MemMode)) &&
-			inst.Dst == asm.R10 && !attrs[i].LiveOutStack.AnyInRange(inst.Offset, int(eff.MemSize)) {
-			drop(i)
-			continue
+		// Stack Dead Store Elimination (DSE) via backward stackLiveMask,
+		// covering both direct R10 stores and derived stack pointers with
+		// verifier-proven constant offsets.
+		if canDrop(i) && (class == asm.StClass || (class == asm.StXClass && op.Mode() == asm.MemMode)) {
+			var stackOff int
+			isStackStore := false
+			if inst.Dst == asm.R10 {
+				stackOff = int(inst.Offset)
+				isStackStore = true
+			} else if dstAttr := attrs[i].Regs[inst.Dst]; dstAttr.Initialized && dstAttr.Class == VerifierStackPointer && dstAttr.OffsetKnown {
+				stackOff = int(dstAttr.Offset) + int(inst.Offset)
+				isStackStore = true
+			}
+			if isStackStore && stackOff >= -isa.MaxStackBytes && stackOff+int(eff.MemSize) <= 0 &&
+				!attrs[i].LiveOutStack.AnyInRange(int16(stackOff), int(eff.MemSize)) {
+				drop(i)
+				continue
+			}
 		}
 
 		// Multi-instruction intra-block store-to-load forwarding on stack.
