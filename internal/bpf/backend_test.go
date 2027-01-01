@@ -174,6 +174,51 @@ func TestFrameAccountingReconcilesPaddingAndClasses(t *testing.T) {
 	}
 }
 
+func TestSubprogramCallPreservesR6ToR9WithoutManualSaveArea(t *testing.T) {
+	// 1. emitSubprogramCall must emit only the BPF call instruction with zero
+	// FrameClassCallSave reservation.
+	var b backend
+	b.frame.track = true
+	b.symbolAliases = make(map[string]string)
+	if err := b.emitSubprogramCall("callee_fn"); err != nil {
+		t.Fatalf("emitSubprogramCall: %v", err)
+	}
+	if len(b.code) != 1 || b.code[0].OpCode.JumpOp() != asm.Call || b.code[0].Reference() != "callee_fn" {
+		t.Fatalf("emitSubprogramCall emitted %v, want single Call.Label(callee_fn)", b.code)
+	}
+	if acc := b.frame.accounting(); acc.FinalBytes != 0 || acc.ByClass[FrameClassCallSave] != 0 {
+		t.Fatalf("unexpected call save frame accounting: %+v", acc)
+	}
+
+	// 2. Verify isa.Verify clears packet bounds proof across subprogram call.
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	pktProg := asm.Instructions{
+		asm.Mov.Reg(asm.R6, asm.R1),
+		asm.LoadMem(asm.R2, asm.R6, 0, asm.Word),
+		asm.LoadMem(asm.R3, asm.R6, 4, asm.Word),
+		asm.Mov.Reg(asm.R4, asm.R2),
+		asm.Add.Imm(asm.R4, 8),
+		asm.JGT.Reg(asm.R4, asm.R3, "drop"),
+		asm.Call.Label("sub_mut"),
+		asm.LoadMem(asm.R2, asm.R6, 0, asm.Word),
+		asm.LoadMem(asm.R3, asm.R6, 4, asm.Word),
+		asm.Mov.Reg(asm.R4, asm.R2),
+		asm.Add.Imm(asm.R4, 8),
+		asm.JGT.Reg(asm.R4, asm.R3, "drop"),
+		asm.Mov.Imm(asm.R0, 2),
+		asm.Return(),
+		asm.Mov.Imm(asm.R0, 1).WithSymbol("drop"),
+		asm.Return(),
+	}
+	attrs, err := isa.AnalyzeAndVerifyWithOptions(pktProg, 0, initRegs, isa.VerifyOptions{})
+	if err != nil {
+		t.Fatalf("AnalyzeAndVerifyWithOptions(pktProg): %v", err)
+	}
+	if attrs[11].PacketValidatedBytes != 0 {
+		t.Fatalf("post-subprogram PacketValidatedBytes = %d, want 0", attrs[11].PacketValidatedBytes)
+	}
+}
+
 func TestLoweringEmitsOnlyReferencedPhiEdgeStubs(t *testing.T) {
 	function := &FunctionIR{}
 	from := &BlockIR{Function: function, Index: 0}

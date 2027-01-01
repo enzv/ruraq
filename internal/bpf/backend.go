@@ -977,8 +977,6 @@ type backend struct {
 	registersIR             map[ValueID]asm.Register
 	scalarSpillColorsIR     map[ValueID]int
 	spillSlots              []int16
-	callSaveOffset          int16
-	hasCallSaveArea         bool
 	slotsIR                 map[ValueID]int16
 	localsIR                map[ValueID]localStorage
 	opaqueLocalIR           map[ValueID]bool
@@ -3024,14 +3022,6 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			}
 		}
 	}
-	if functionCallsSubprogram(b.irFunction, b.callSymbolsIR) {
-		offset, err := b.allocateClass(FrameClassCallSave, 8*len(calleeSavedRegisters), 8)
-		if err != nil {
-			return nil, wrapSourceError(fset, functionIR.Pos, err)
-		}
-		b.callSaveOffset = offset
-		b.hasCallSaveArea = true
-	}
 	if ownership := functionPlanOwnership(b.functionPlan); ownership != nil {
 		for _, block := range b.irFunction.Blocks {
 			for _, instruction := range block.Instructions {
@@ -4490,9 +4480,11 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 	if n == 0 {
 		return insns, false
 	}
-	// Preserve subprogram R6..R9 zero-init and post-subprogram-call R6..R9
-	// caller-save restores. For entry functions, prune unused R6..R9 prologue
-	// zeroing based on exact usedCalleeSavedMask + liveOutRegs.
+	// Preserve subprogram R6..R9 zero-init prologue. For entry functions,
+	// prune unused R6..R9 prologue zeroing based on exact usedCalleeSavedMask
+	// + liveOutRegs. Ordinary BPF subprogram calls preserve R6..R9 per the
+	// BPF calling convention, so callers do not emit manual save/restore
+	// stacks around Call.Label.
 	abiPreserved := make([]bool, n)
 	usedCS := usedCalleeSavedMask(insns)
 	for i := 0; i < n && i < len(calleeSavedRegisters); i++ {
@@ -4500,16 +4492,6 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		if inst.OpCode == asm.Mov.Op(asm.ImmSource) && inst.Dst >= asm.R6 && inst.Dst <= asm.R9 && inst.Constant == 0 {
 			if !entry || (usedCS&regMaskBit(inst.Dst) != 0 && attrs[i].LiveOutRegs&regMaskBit(inst.Dst) != 0) {
 				abiPreserved[i] = true
-			}
-		}
-	}
-	for i, inst := range insns {
-		if inst.OpCode.Class() == asm.JumpClass && inst.OpCode.JumpOp() == asm.Call && inst.Reference() != "" && !inst.IsKfuncCall() {
-			for k := 1; k <= len(calleeSavedRegisters) && i+k < n; k++ {
-				ld := insns[i+k]
-				if ld.OpCode == asm.LoadMemOp(asm.DWord) && ld.Src == asm.R10 && ld.Dst >= asm.R6 && ld.Dst <= asm.R9 {
-					abiPreserved[i+k] = true
-				}
 			}
 		}
 	}
@@ -7967,34 +7949,9 @@ func constantInt64(value constant.Value) (int64, bool) {
 	return int64(unsigned), ok
 }
 
-func functionCallsSubprogram(function *FunctionIR, callSymbols map[*FunctionIR]string) bool {
-	if function == nil {
-		return false
-	}
-	for _, call := range function.Calls {
-		if call == nil || call.Callee == nil {
-			continue
-		}
-		if _, ok := callSymbols[call.Callee]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 func (b *backend) emitSubprogramCall(symbol string) error {
-	if !b.hasCallSaveArea {
-		return FormatError("subprogram call has no callee-saved register area")
-	}
-	for index, register := range calleeSavedRegisters {
-		offset := b.callSaveOffset + int16(index*8)
-		b.emit(asm.StoreMem(asm.R10, offset, register, asm.DWord))
-	}
+	// R6..R9 are callee-saved across ordinary BPF-to-BPF subprogram calls.
 	b.emit(asm.Call.Label(symbol))
-	for index, register := range calleeSavedRegisters {
-		offset := b.callSaveOffset + int16(index*8)
-		b.emit(asm.LoadMem(register, asm.R10, offset, asm.DWord))
-	}
 	return nil
 }
 
