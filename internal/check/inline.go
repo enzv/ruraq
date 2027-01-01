@@ -1972,13 +1972,15 @@ func RefineFunctionIR(fn *mir.Func, analysis *RefineAnalysis) int {
 	for iter := 0; iter < 4; iter++ {
 		changed := 0
 		var dt *domTree
-		if len(fn.Blocks) > 1 {
+		if len(fn.Blocks) > 0 {
 			dt = buildDomTree(fn)
 		}
 		changed += decomposeUser(fn, dt, analysis)
 		if dt != nil {
 			changed += refineGVNIR(fn, dt, analysis)
-			changed += refineLICMIR(fn, dt, analysis)
+			if len(fn.Blocks) > 1 {
+				changed += refineLICMIR(fn, dt, analysis)
+			}
 		}
 		changed += refineAlgebraicAndPhiIR(fn, analysis)
 		changed += refineDeadPureIR(fn, analysis)

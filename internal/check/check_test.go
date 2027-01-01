@@ -2083,3 +2083,53 @@ func TestQueryTerminationCycleAndAcyclicReuse(t *testing.T) {
 		}
 	})
 }
+
+func TestRefineFunctionIRSingleBlockGVN(t *testing.T) {
+	u64 := types.Typ[types.Uint64]
+	fn := &mir.Func{Name: "single_gvn", Values: []*mir.Value{nil}}
+	blk := &mir.Block{Function: fn, Index: 0}
+	fn.Blocks = []*mir.Block{blk}
+
+	addParam := func() mir.ValueID {
+		id := mir.ValueID(len(fn.Values))
+		fn.Values = append(fn.Values, &mir.Value{ID: id, Kind: mir.ValParam, Type: u64, Function: fn})
+		fn.Params = append(fn.Params, id)
+		return id
+	}
+	addBin := func(tok token.Token, a, b mir.ValueID) *mir.Inst {
+		id := mir.ValueID(len(fn.Values))
+		inst := &mir.Inst{ID: id, Operation: mir.OpBinOp, Token: tok, Type: u64, Args: []mir.ValueID{a, b}, Block: blk}
+		fn.Values = append(fn.Values, &mir.Value{ID: id, Kind: mir.ValInstr, Type: u64, Function: fn, Def: inst})
+		blk.Instructions = append(blk.Instructions, inst)
+		return inst
+	}
+
+	p0 := addParam()
+	p1 := addParam()
+	sum1 := addBin(token.ADD, p0, p1)
+	sum2 := addBin(token.ADD, p1, p0) // commutative duplicate
+	div1 := addBin(token.QUO, sum1.ID, p1)
+	div2 := addBin(token.QUO, sum2.ID, p1) // trapping QUO must NOT be GVN-deduplicated
+	out := addBin(token.ADD, div1.ID, div2.ID)
+	blk.Instructions = append(blk.Instructions, &mir.Inst{Operation: mir.OpReturn, Args: []mir.ValueID{out.ID}, Block: blk})
+	rebuildValueUsersIR(fn)
+
+	changed := RefineFunctionIR(fn, nil)
+	if changed == 0 {
+		t.Fatalf("expected single-block GVN to eliminate duplicate commutative add")
+	}
+	adds, quos := 0, 0
+	for _, inst := range blk.Instructions {
+		if inst.Operation == mir.OpBinOp {
+			switch inst.Token {
+			case token.ADD:
+				adds++
+			case token.QUO:
+				quos++
+			}
+		}
+	}
+	if adds != 2 || quos != 2 {
+		t.Fatalf("expected 2 adds (sum1 + out) and 2 preserved quos, got adds=%d quos=%d", adds, quos)
+	}
+}
