@@ -40,20 +40,65 @@ var (
 	epsoMinFreq = flag.Int("epso.min-freq", 20, "minimum corpus frequency for reporting an actionable candidate")
 	epsoMaxLen  = flag.Int("epso.max-len", 4, "max window length for extracted def-use slices")
 	epsoStrict  = flag.Bool("epso.strict", false, "exit non-zero if actionable unoptimized candidates are found")
-	epsoMCMC    = flag.Duration("epso.mcmc", 0, "optional K2-style stochastic MCMC search budget (0 = disabled)")
+	epsoIDDFS   = flag.Duration("epso.iddfs", 0, "optional bounded IDDFS search budget (0 = disabled)")
 )
 
-// equivCache memoizes canonical (orig, cand) equivalence and K2 safety results
-// using 64-bit FNV-1a hashes (K2 §5 V, Table 6).
+type synthOutcome uint8
+
+const (
+	synthSamplePass synthOutcome = iota
+	synthSampleMismatch
+	synthUnsafe
+	synthTimeout
+	synthExhausted
+)
+
+func (o synthOutcome) String() string {
+	switch o {
+	case synthSamplePass:
+		return "sample_pass"
+	case synthSampleMismatch:
+		return "sample_mismatch"
+	case synthUnsafe:
+		return "unsafe"
+	case synthTimeout:
+		return "timeout"
+	case synthExhausted:
+		return "exhausted"
+	default:
+		return "unknown"
+	}
+}
+
+type sampleWitness struct {
+	trial   int
+	reg     asm.Register
+	origVal uint64
+	candVal uint64
+}
+
+type equivCacheEntry struct {
+	orig    asm.Instructions
+	cand    asm.Instructions
+	outMask uint16
+	ok      bool
+}
+
+// equivCache memoizes canonical (orig, cand, outMask) sample-validation results
+// using 64-bit hashes with exact structural equality checks on lookup.
 type equivCache struct {
-	entries map[uint64]bool
+	hashFn  func(orig, cand asm.Instructions, outMask uint16) uint64
+	buckets map[uint64][]equivCacheEntry
 	hits    int
 	misses  int
 }
 
-func hashCanonicalPair(orig, cand asm.Instructions) uint64 {
+func hashCanonicalPair(orig, cand asm.Instructions, outMask uint16) uint64 {
 	h := fnv.New64a()
 	var buf [16]byte
+	buf[0] = byte(outMask)
+	buf[1] = byte(outMask >> 8)
+	_, _ = h.Write(buf[:2])
 	writeSeq := func(seq asm.Instructions) {
 		for _, inst := range seq {
 			buf[0] = byte(inst.OpCode)
@@ -74,24 +119,46 @@ func hashCanonicalPair(orig, cand asm.Instructions) uint64 {
 	return h.Sum64()
 }
 
-func (c *equivCache) lookup(orig, cand asm.Instructions) (ok, found bool) {
-	if c.entries == nil {
+func (c *equivCache) key(orig, cand asm.Instructions, outMask uint16) uint64 {
+	if c.hashFn != nil {
+		return c.hashFn(orig, cand, outMask)
+	}
+	return hashCanonicalPair(orig, cand, outMask)
+}
+
+func (c *equivCache) lookup(orig, cand asm.Instructions, outMask uint16) (ok, found bool) {
+	if c.buckets == nil {
+		c.misses++
 		return false, false
 	}
-	v, hit := c.entries[hashCanonicalPair(orig, cand)]
-	if hit {
-		c.hits++
-		return v, true
+	for _, e := range c.buckets[c.key(orig, cand, outMask)] {
+		if e.outMask == outMask && insnsEqualExact(e.orig, orig) && insnsEqualExact(e.cand, cand) {
+			c.hits++
+			return e.ok, true
+		}
 	}
 	c.misses++
 	return false, false
 }
 
-func (c *equivCache) store(orig, cand asm.Instructions, ok bool) {
-	if c.entries == nil {
-		c.entries = make(map[uint64]bool, 512)
+func (c *equivCache) store(orig, cand asm.Instructions, outMask uint16, ok bool) {
+	if c.buckets == nil {
+		c.buckets = make(map[uint64][]equivCacheEntry, 512)
 	}
-	c.entries[hashCanonicalPair(orig, cand)] = ok
+	k := c.key(orig, cand, outMask)
+	for i := range c.buckets[k] {
+		e := &c.buckets[k][i]
+		if e.outMask == outMask && insnsEqualExact(e.orig, orig) && insnsEqualExact(e.cand, cand) {
+			e.ok = ok
+			return
+		}
+	}
+	c.buckets[k] = append(c.buckets[k], equivCacheEntry{
+		orig:    append(asm.Instructions(nil), orig...),
+		cand:    append(asm.Instructions(nil), cand...),
+		outMask: outMask,
+		ok:      ok,
+	})
 }
 
 func (c *equivCache) hitRate() float64 {
@@ -103,10 +170,11 @@ func (c *equivCache) hitRate() float64 {
 }
 
 type epsoConfig struct {
-	budget  time.Duration
-	topK    int
-	minFreq int
-	maxLen  int
+	budget   time.Duration
+	topK     int
+	minFreq  int
+	maxLen   int
+	maxNodes int
 }
 
 type bytecodeCollector struct {
@@ -162,15 +230,17 @@ type epsoCandidate struct {
 	freq      int
 	saveSlots int
 	saveCost  uint32
+	outcome   synthOutcome
 	origText  string
 	candText  string
 }
 
 type epsoReport struct {
-	programs   int
-	insns      int
-	elapsed    time.Duration
-	candidates []epsoCandidate
+	programs          int
+	insns             int
+	skippedIneligible int
+	elapsed           time.Duration
+	candidates        []epsoCandidate
 }
 
 func (r epsoReport) hasActionable() bool {
@@ -178,14 +248,13 @@ func (r epsoReport) hasActionable() bool {
 }
 
 func (r epsoReport) write(w io.Writer) {
-	fmt.Fprintf(w, "epso: scanned %d programs (%d insns) in %s, %d actionable candidates\n",
-		r.programs, r.insns, r.elapsed.Round(time.Millisecond), len(r.candidates))
+	fmt.Fprintf(w, "epso: scanned %d programs (%d insns, skipped %d ineligible slices) in %s, %d sample_pass candidates\n",
+		r.programs, r.insns, r.skippedIneligible, r.elapsed.Round(time.Millisecond), len(r.candidates))
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "RANK\tFREQ\tSAVE\tSCORE\tSLICE -> CANDIDATE")
+	fmt.Fprintln(tw, "RANK\tFREQ\tSLOTS\tCOST\tSTATUS\tSLICE -> CANDIDATE")
 	for i, c := range r.candidates {
-		score := c.freq * c.saveSlots
-		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%s -> %s\n",
-			i+1, c.freq, c.saveSlots, score, c.origText, c.candText)
+		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%s\t%s -> %s\n",
+			i+1, c.freq, c.saveSlots, c.saveCost, c.outcome, c.origText, c.candText)
 	}
 	_ = tw.Flush()
 }
@@ -198,7 +267,7 @@ func formatSliceOneLine(insns asm.Instructions) string {
 	return strings.Join(parts, "; ")
 }
 
-func splitStraightLineBlocks(insns asm.Instructions) []asm.Instructions {
+func splitStraightLineBlocks(insns asm.Instructions, coreSymbols map[string]bool) []asm.Instructions {
 	var blocks []asm.Instructions
 	start := 0
 	for i, inst := range insns {
@@ -206,8 +275,7 @@ func splitStraightLineBlocks(insns asm.Instructions) []asm.Instructions {
 			blocks = append(blocks, insns[start:i])
 			start = i
 		}
-		eff := currentBPF.Instructions.Effect(inst)
-		if eff.IsJump || eff.IsBranch || eff.IsCall || eff.IsExit {
+		if isSuperoptBlockBarrier(inst, coreSymbols) {
 			if i > start {
 				blocks = append(blocks, insns[start:i])
 			}
@@ -260,13 +328,20 @@ func mineEPSOCandidates(programs []asm.Instructions, totalInsns int, cfg epsoCon
 		freq  int
 	}
 	buckets := make(map[string]*sliceBucket)
+	skippedIneligible := 0
 	for _, prog := range programs {
-		for _, blk := range splitStraightLineBlocks(prog) {
+		for _, blk := range splitStraightLineBlocks(prog, nil) {
 			for _, sl := range extractDefUseSlices(blk, cfg.maxLen) {
 				if len(sl.insns) < 2 || len(sl.insns) > cfg.maxLen {
 					continue
 				}
 				canon, _ := canonicalizeSlice(sl.insns)
+				// Filter scalar synthesis eligibility BEFORE topK ranking so
+				// frequent memory slices cannot shadow eligible ALU slices.
+				if _, _, ok := isPureScalarALUSlice(canon); !ok {
+					skippedIneligible++
+					continue
+				}
 				key := formatSliceOneLine(canon)
 				if b, ok := buckets[key]; ok {
 					b.freq++
@@ -297,17 +372,17 @@ func mineEPSOCandidates(programs []asm.Instructions, totalInsns int, cfg epsoCon
 
 	cm := defaultCostModel()
 	var cache equivCache
-	var safetySeeds []bpfVMState
 	report := epsoReport{
-		programs: len(programs),
-		insns:    totalInsns,
+		programs:          len(programs),
+		insns:             totalInsns,
+		skippedIneligible: skippedIneligible,
 	}
 	for _, b := range ranked {
 		if time.Now().After(deadline) {
 			break
 		}
-		cand, ok := synthesizeShorterSlice(b.insns, cm, deadline, &cache, &safetySeeds)
-		if !ok {
+		cand, outcome, _ := synthesizeShorterSlice(b.insns, cm, deadline, cfg.maxNodes, &cache)
+		if outcome != synthSamplePass {
 			continue
 		}
 		origSlots := insnSlotCount(b.insns)
@@ -317,21 +392,18 @@ func mineEPSOCandidates(programs []asm.Instructions, totalInsns int, cfg epsoCon
 		if candCost > origCost || (candCost == origCost && candSlots >= origSlots) {
 			continue
 		}
-		saveSlots := origSlots - candSlots
-		if saveSlots <= 0 {
-			saveSlots = 1
-		}
 		report.candidates = append(report.candidates, epsoCandidate{
 			freq:      b.freq,
-			saveSlots: saveSlots,
+			saveSlots: origSlots - candSlots,
 			saveCost:  origCost - candCost,
+			outcome:   outcome,
 			origText:  b.key,
 			candText:  formatSliceOneLine(cand),
 		})
 	}
 	sort.Slice(report.candidates, func(i, j int) bool {
-		si := report.candidates[i].freq * report.candidates[i].saveSlots
-		sj := report.candidates[j].freq * report.candidates[j].saveSlots
+		si := report.candidates[i].freq * int(report.candidates[i].saveCost)
+		sj := report.candidates[j].freq * int(report.candidates[j].saveCost)
 		if si != sj {
 			return si > sj
 		}
@@ -342,16 +414,14 @@ func mineEPSOCandidates(programs []asm.Instructions, totalInsns int, cfg epsoCon
 }
 
 // synthesizeShorterSlice runs bounded IDDFS with EPSO's three pruning rules
-// (distance lower bound, failed-state memoization, and redundant-def pruning)
-// over pure scalar ALU slices, verified by 64-vector interpretBPF equivalence
-// and K2 safety checks.
-func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.Time, cache *equivCache, safetySeeds *[]bpfVMState) (asm.Instructions, bool) {
+// over pure scalar ALU slices, validated by 64-vector interpretBPF sampling
+// and internal verifier safety checks.
+func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.Time, maxNodes int, cache *equivCache) (asm.Instructions, synthOutcome, int) {
 	liveRegs, outMask, ok := isPureScalarALUSlice(orig)
 	if !ok || len(orig) < 2 {
-		return nil, false
+		return nil, synthExhausted, 0
 	}
 
-	// Build candidate register and immediate pools from the original slice.
 	var regs []asm.Register
 	for r := asm.R0; r <= asm.R5; r++ {
 		if liveRegs&regMaskBit(r) != 0 {
@@ -359,7 +429,11 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 		}
 	}
 	immSet := map[int32]bool{0: true, 1: true}
+	hasALU32 := false
 	for _, inst := range orig {
+		if inst.OpCode.Class() == asm.ALUClass {
+			hasALU32 = true
+		}
 		if inst.OpCode.Source() == asm.ImmSource && inst.Constant >= math.MinInt32 && inst.Constant <= math.MaxInt32 {
 			immSet[int32(inst.Constant)] = true
 		}
@@ -370,7 +444,6 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 	}
 	sort.Slice(imms, func(i, j int) bool { return imms[i] < imms[j] })
 
-	// Enumerate compact ALU search alphabet.
 	var alphabet []asm.Instruction
 	for _, dst := range regs {
 		alphabet = append(alphabet, asm.Mov.Reg32(dst, dst))
@@ -383,6 +456,16 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 				asm.Or.Imm(dst, imm),
 				asm.Xor.Imm(dst, imm),
 			)
+			if hasALU32 {
+				alphabet = append(alphabet,
+					asm.And.Imm32(dst, imm),
+					asm.Or.Imm32(dst, imm),
+					asm.Xor.Imm32(dst, imm),
+				)
+				if imm >= 0 && imm < 32 {
+					alphabet = append(alphabet, asm.LSh.Imm32(dst, imm), asm.RSh.Imm32(dst, imm))
+				}
+			}
 			if imm >= 0 && imm < 64 {
 				alphabet = append(alphabet, asm.LSh.Imm(dst, imm), asm.RSh.Imm(dst, imm), asm.ArSh.Imm(dst, imm))
 			}
@@ -402,7 +485,6 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 		}
 	}
 
-	// Precompute 4 fast seed states for IDDFS distance pruning.
 	const numSeeds = 4
 	var seedInputs [numSeeds]bpfVMState
 	var seedTargets [numSeeds]bpfVMState
@@ -423,7 +505,7 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 		}
 		seedTargets[s] = seedInputs[s]
 		if err := interpretBPF(orig, &seedTargets[s], 64); err != nil {
-			return nil, false
+			return nil, synthExhausted, 0
 		}
 	}
 
@@ -466,16 +548,21 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 	failed := make(map[uint64]int, 1024)
 	curSeq := make(asm.Instructions, 0, len(orig)-1)
 	var found asm.Instructions
+	nodes := 0
+	timedOut := false
+	lastReject := synthExhausted
 
 	var dfs func(rem int, states [numSeeds]bpfVMState, lastWritten asm.Register) bool
 	dfs = func(rem int, states [numSeeds]bpfVMState, lastWritten asm.Register) bool {
-		if time.Now().After(deadline) {
+		if (!deadline.IsZero() && time.Now().After(deadline)) || (maxNodes > 0 && nodes >= maxNodes) {
+			timedOut = true
 			return false
 		}
+		nodes++
 		dist := distanceLowerBound(&states)
 		if dist == 0 {
 			if cache != nil {
-				if cachedOK, hit := cache.lookup(orig, curSeq); hit {
+				if cachedOK, hit := cache.lookup(orig, curSeq, outMask); hit {
 					if cachedOK {
 						found = append(asm.Instructions(nil), curSeq...)
 						return true
@@ -483,28 +570,26 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 					return false
 				}
 			}
-			verified := verifySynthesizedCandidate(orig, curSeq, regs, outMask, safetySeeds)
+			outcome, _ := verifySynthesizedCandidate(orig, curSeq, regs, outMask)
 			if cache != nil {
-				cache.store(orig, curSeq, verified)
+				cache.store(orig, curSeq, outMask, outcome == synthSamplePass)
 			}
-			if verified {
+			if outcome == synthSamplePass {
 				found = append(asm.Instructions(nil), curSeq...)
 				return true
 			}
+			lastReject = outcome
 			return false
 		}
-		// Pruning 1: distance lower bound d(S, T) > remaining depth.
 		if dist > rem {
 			return false
 		}
-		// Pruning 2: failed-state memoization by remaining depth.
 		sh := hashStates(&states)
 		if prevRem, seen := failed[sh]; seen && prevRem >= rem {
 			return false
 		}
 
 		for _, cand := range alphabet {
-			// Pruning 3: redundant definition pruning.
 			if lastWritten != 0 && cand.Dst == lastWritten && insnReadMask(cand)&regMaskBit(lastWritten) == 0 {
 				continue
 			}
@@ -528,6 +613,9 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 				return true
 			}
 			curSeq = curSeq[:len(curSeq)-1]
+			if timedOut {
+				return false
+			}
 		}
 		if prevRem, seen := failed[sh]; !seen || rem > prevRem {
 			failed[sh] = rem
@@ -536,32 +624,23 @@ func synthesizeShorterSlice(orig asm.Instructions, cm costModel, deadline time.T
 	}
 
 	for maxDepth := 1; maxDepth < len(orig); maxDepth++ {
-		if time.Now().After(deadline) {
-			break
+		if timedOut {
+			return nil, synthTimeout, nodes
 		}
 		if dfs(maxDepth, seedInputs, 0) {
-			return found, true
+			return found, synthSamplePass, nodes
 		}
 	}
-	return nil, false
+	if timedOut {
+		return nil, synthTimeout, nodes
+	}
+	return nil, lastReject, nodes
 }
 
-// verifySynthesizedCandidate runs the two-layer verification gate:
-// 64-vector interpretBPF equivalence on all outMask registers.
-// K2 safety verification via analyzeAndVerifyInstructionsWithInit.
-func verifySynthesizedCandidate(orig, cand asm.Instructions, regs []asm.Register, outMask uint16, safetySeeds *[]bpfVMState) bool {
-	if safetySeeds != nil {
-		for _, seed := range *safetySeeds {
-			sOrig, sCand := seed, seed
-			if interpretBPF(orig, &sOrig, 64) == nil && interpretBPF(cand, &sCand, 64) == nil {
-				for _, r := range regs {
-					if outMask&regMaskBit(r) != 0 && sOrig.Regs[r] != sCand.Regs[r] {
-						return false
-					}
-				}
-			}
-		}
-	}
+// verifySynthesizedCandidate runs sample-based equivalence validation (64
+// vectors) plus internal verifier safety checks, returning a concrete witness
+// on mismatch without fabricating safety counterexamples.
+func verifySynthesizedCandidate(orig, cand asm.Instructions, regs []asm.Register, outMask uint16) (synthOutcome, *sampleWitness) {
 	rng := rand.New(rand.NewSource(1337))
 	for trial := 0; trial < 64; trial++ {
 		var sOrig, sCand bpfVMState
@@ -588,14 +667,19 @@ func verifySynthesizedCandidate(orig, cand asm.Instructions, regs []asm.Register
 		}
 		sCand = sOrig
 		if err := interpretBPF(orig, &sOrig, 64); err != nil {
-			return false
+			return synthSampleMismatch, &sampleWitness{trial: trial}
 		}
 		if err := interpretBPF(cand, &sCand, 64); err != nil {
-			return false
+			return synthSampleMismatch, &sampleWitness{trial: trial}
 		}
 		for _, r := range regs {
 			if outMask&regMaskBit(r) != 0 && sOrig.Regs[r] != sCand.Regs[r] {
-				return false
+				return synthSampleMismatch, &sampleWitness{
+					trial:   trial,
+					reg:     r,
+					origVal: sOrig.Regs[r],
+					candVal: sCand.Regs[r],
+				}
 			}
 		}
 	}
@@ -607,24 +691,15 @@ func verifySynthesizedCandidate(orig, cand asm.Instructions, regs []asm.Register
 	prog := append(asm.Instructions(nil), cand...)
 	prog = append(prog, asm.Mov.Imm(asm.R0, 0), asm.Return())
 	if _, err := analyzeAndVerifyInstructionsWithInit(prog, 0, initRegs); err != nil {
-		// K2 §6 safety counterexample feedback: record a synthetic edge-case seed.
-		if safetySeeds != nil && len(*safetySeeds) < 128 {
-			var ce bpfVMState
-			ce.Regs[asm.R10] = MaxStackBytes
-			for _, r := range regs {
-				ce.Regs[r] = 0xdeadbeef00000001
-			}
-			*safetySeeds = append(*safetySeeds, ce)
-		}
-		return false
+		return synthUnsafe, nil
 	}
-	return true
+	return synthSamplePass, nil
 }
 
-// TestEPSOOptionalMCMC provides an opt-in K2-style Metropolis-Hastings search
-// when invoked explicitly with `-epso.mcmc=<duration>`. Disabled by default.
-func TestEPSOOptionalMCMC(t *testing.T) {
-	if *epsoMCMC <= 0 {
+// TestEPSOOptionalIDDFS provides an opt-in bounded IDDFS search test when
+// invoked explicitly with `-epso.iddfs=<duration>`. Disabled by default.
+func TestEPSOOptionalIDDFS(t *testing.T) {
+	if *epsoIDDFS <= 0 {
 		return
 	}
 	orig := asm.Instructions{
@@ -632,9 +707,77 @@ func TestEPSOOptionalMCMC(t *testing.T) {
 		asm.Add.Imm(asm.R0, 5),
 	}
 	var cache equivCache
-	var seeds []bpfVMState
-	cand, ok := synthesizeShorterSlice(orig, defaultCostModel(), time.Now().Add(*epsoMCMC), &cache, &seeds)
-	t.Logf("mcmc search found=%v cand=%v cache_hit_rate=%.2f", ok, cand, cache.hitRate())
+	cand, outcome, nodes := synthesizeShorterSlice(orig, defaultCostModel(), time.Now().Add(*epsoIDDFS), 0, &cache)
+	t.Logf("iddfs search outcome=%s nodes=%d cand=%v cache_hit_rate=%.2f", outcome, nodes, cand, cache.hitRate())
+}
+
+func TestEquivCacheCollisionSafety(t *testing.T) {
+	cache := equivCache{
+		hashFn: func(_, _ asm.Instructions, _ uint16) uint64 { return 0x1234 },
+	}
+	origA := asm.Instructions{asm.Add.Imm(asm.R0, 1), asm.Add.Imm(asm.R0, 2)}
+	candA := asm.Instructions{asm.Add.Imm(asm.R0, 3)}
+	origB := asm.Instructions{asm.Add.Imm(asm.R0, 4), asm.Add.Imm(asm.R0, 5)}
+	candB := asm.Instructions{asm.Add.Imm(asm.R0, 99)}
+
+	cache.store(origA, candA, regMaskBit(asm.R0), true)
+	if ok, hit := cache.lookup(origB, candB, regMaskBit(asm.R0)); hit || ok {
+		t.Fatalf("forced hash collision returned false hit: ok=%v hit=%v", ok, hit)
+	}
+	if ok, hit := cache.lookup(origA, candA, regMaskBit(asm.R0)); !hit || !ok {
+		t.Fatalf("expected exact hit for origA/candA, got ok=%v hit=%v", ok, hit)
+	}
+}
+
+func TestSplitStraightLineBlocksAtomicBarrier(t *testing.T) {
+	insns := asm.Instructions{
+		asm.Mov.Imm(asm.R0, 1),
+		asm.Add.Imm(asm.R0, 2),
+		asm.StoreXAdd(asm.R1, asm.R0, asm.DWord),
+		asm.Add.Imm(asm.R0, 3),
+		asm.Add.Imm(asm.R0, 4),
+	}
+	blocks := splitStraightLineBlocks(insns, nil)
+	if len(blocks) != 2 {
+		t.Fatalf("atomic barrier produced %d blocks, want 2", len(blocks))
+	}
+}
+
+func TestMinerFiltersBeforeTopKAndSynthesizesALU32(t *testing.T) {
+	// Memory slice appears 100 times; eligible ALU32 slice appears 25 times.
+	// With topK=1, the ineligible memory slice must not shadow the ALU32 slice.
+	var corpus []asm.Instructions
+	for range 100 {
+		corpus = append(corpus, asm.Instructions{
+			asm.LoadMem(asm.R0, asm.R10, -8, asm.DWord),
+			asm.StoreMem(asm.R10, -16, asm.R0, asm.DWord),
+			asm.Return(),
+		})
+	}
+	mask := int32(-0x80000000) // 0x80000000 requires ALU32 AND32 to zero upper 32 bits
+	for range 25 {
+		corpus = append(corpus, asm.Instructions{
+			asm.And.Imm32(asm.R0, mask),
+			asm.And.Imm32(asm.R0, mask),
+			asm.Return(),
+		})
+	}
+	rep := mineEPSOCandidates(corpus, len(corpus)*3, epsoConfig{
+		budget:   2 * time.Second,
+		topK:     1,
+		minFreq:  20,
+		maxLen:   4,
+		maxNodes: 2000,
+	})
+	if rep.skippedIneligible == 0 {
+		t.Fatalf("expected ineligible memory slices to be counted, got 0")
+	}
+	if len(rep.candidates) != 1 {
+		t.Fatalf("got %d candidates, want 1 ALU32 candidate (report=%+v)", len(rep.candidates), rep)
+	}
+	if rep.candidates[0].outcome != synthSamplePass || rep.candidates[0].saveSlots != 1 {
+		t.Fatalf("unexpected ALU32 candidate: %+v", rep.candidates[0])
+	}
 }
 
 func BenchmarkEPSOCoverage(b *testing.B) {
@@ -663,6 +806,9 @@ func BenchmarkEPSOCoverage(b *testing.B) {
 	var last epsoReport
 	for i := 0; i < b.N; i++ {
 		last = mineEPSOCandidates(corpus, total, cfg)
+	}
+	if last.programs == 0 {
+		b.Fatal("BenchmarkEPSOCoverage scanned 0 programs")
 	}
 	var totalSave int
 	for _, c := range last.candidates {
