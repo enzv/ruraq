@@ -1812,3 +1812,270 @@ func TestStackDSEDerivedFrameBase(t *testing.T) {
 		}
 	})
 }
+
+func TestRefineBytecodeStackLoadToLoadReuse(t *testing.T) {
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	initRegs[asm.R3] = isa.ScalarRegAttr()
+	opts := isa.VerifyOptions{}
+
+	countStackLoads := func(insns asm.Instructions) int {
+		c := 0
+		for _, ins := range insns {
+			if ins.OpCode.Class() == asm.LdXClass && ins.OpCode.Mode() == asm.MemMode && ins.Src == asm.R10 {
+				c++
+			}
+		}
+		return c
+	}
+
+	// Prefix helper: initialize [r10-16] before a join label so store-to-load
+	// forwarding cannot fire across the label and only load-to-load reuse applies.
+	prefixInit := func(val int64) asm.Instructions {
+		return asm.Instructions{
+			asm.StoreImm(asm.R10, -16, val, asm.DWord),
+			asm.Ja.Label("after_init"),
+		}
+	}
+
+	t.Run("RepeatedScalarDWordForwardedToMov", func(t *testing.T) {
+		prog := append(prefixInit(0x123456),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord),
+			asm.Add.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, changed := refineBytecodePass(prog, attrs, nil, nil, true)
+		if !changed || countStackLoads(opt) != 1 {
+			t.Fatalf("expected second scalar stack load rewritten to mov, changed=%v loads=%d:\n%s", changed, countStackLoads(opt), opt)
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 2*0x123456 {
+			t.Fatalf("VM mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("SameRegReloadDropped", func(t *testing.T) {
+		prog := append(prefixInit(42),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord),
+			asm.Add.Reg(asm.R0, asm.R6),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, changed := refineBytecodePass(prog, attrs, nil, nil, true)
+		if !changed || countStackLoads(opt) != 1 {
+			t.Fatalf("expected same-register reload dropped, changed=%v loads=%d:\n%s", changed, countStackLoads(opt), opt)
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 84 {
+			t.Fatalf("VM mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("DifferentWidthsNotForwarded", func(t *testing.T) {
+		prog := append(prefixInit(0x01020304),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.Byte).WithSymbol("after_init"),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.Word),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Add.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("different-width loads must both remain, got %d:\n%s", countStackLoads(opt), opt)
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] {
+			t.Fatalf("VM mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("PartialByteOverwriteInvalidatesDWord", func(t *testing.T) {
+		prog := append(prefixInit(0x11223344),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.StoreImm(asm.R10, -12, 0x99, asm.Byte),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Xor.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("partial overwrite must invalidate cached DWord load, got %d loads:\n%s", countStackLoads(opt), opt)
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] == 0 {
+			t.Fatalf("partial overwrite corrupted: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("HolderClobberInvalidatesLoad", func(t *testing.T) {
+		prog := append(prefixInit(10),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.Add.Imm(asm.R6, 5),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Add.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("holder clobber must invalidate cached load, got %d loads:\n%s", countStackLoads(opt), opt)
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 25 {
+			t.Fatalf("VM mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("IndirectAliasStoreInvalidatesLoad", func(t *testing.T) {
+		prog := append(prefixInit(10),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -16),
+			asm.StoreImm(asm.R2, 0, 99, asm.DWord),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Add.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("indirect store must invalidate cached load, got %d loads:\n%s", countStackLoads(opt), opt)
+		}
+		var sOrig, sOpt isa.VMState
+		sOrig.Regs[asm.R10], sOpt.Regs[asm.R10] = isa.MaxStackBytes, isa.MaxStackBytes
+		if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+			t.Fatal(err)
+		}
+		if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] || sOpt.Regs[asm.R0] != 109 {
+			t.Fatalf("VM mismatch: orig=%#x opt=%#x", sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+		}
+	})
+
+	t.Run("LabelBarrierInvalidatesLoad", func(t *testing.T) {
+		prog := append(prefixInit(7),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.JEq.Imm(asm.R3, 1, "join"),
+			asm.StoreImm(asm.R10, -16, 9, asm.DWord),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord).WithSymbol("join"),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Add.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("label barrier must invalidate cached load, got %d loads:\n%s", countStackLoads(opt), opt)
+		}
+	})
+
+	t.Run("PointerSlotLoadExcluded", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.StoreMem(asm.R10, -16, asm.R1, asm.DWord),
+			asm.Ja.Label("after_ptr"),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_ptr"),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord),
+			asm.LoadMem(asm.R0, asm.R6, 0, asm.Word),
+			asm.LoadMem(asm.R2, asm.R7, 0, asm.Word),
+			asm.Add.Reg(asm.R0, asm.R2),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("pointer slot load must NOT be forwarded by scalar load-to-load reuse, got %d loads:\n%s", countStackLoads(opt), opt)
+		}
+	})
+
+	t.Run("HelperCallInvalidatesLoad", func(t *testing.T) {
+		prog := append(prefixInit(11),
+			asm.LoadMem(asm.R6, asm.R10, -16, asm.DWord).WithSymbol("after_init"),
+			asm.Mov.Reg(asm.R1, asm.R10),
+			asm.Add.Imm(asm.R1, -16),
+			asm.Mov.Imm(asm.R2, 8),
+			asm.FnTracePrintk.Call(),
+			asm.LoadMem(asm.R7, asm.R10, -16, asm.DWord),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Add.Reg(asm.R0, asm.R7),
+			asm.Return(),
+		)
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 16, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		if countStackLoads(opt) != 2 {
+			t.Fatalf("helper call must invalidate cached load, got %d loads:\n%s", countStackLoads(opt), opt)
+		}
+	})
+}

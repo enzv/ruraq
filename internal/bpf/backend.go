@@ -4521,11 +4521,13 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 		off      int16
 		size     asm.Size
 		isConst  bool
+		fromLoad bool
 		constVal int64
 		reg      asm.Register
 		valid    bool
 	}
 	var stackVals [16]stackValEntry
+	stackValCursor := 0
 	clearStackVals := func() {
 		for k := range stackVals {
 			stackVals[k].valid = false
@@ -4563,9 +4565,33 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			}
 		}
 		if slot < 0 {
-			slot = 0
+			slot = stackValCursor
+			stackValCursor = (stackValCursor + 1) % len(stackVals)
 		}
 		stackVals[slot] = stackValEntry{off: off, size: sz, isConst: isConst, constVal: constVal, reg: reg, valid: true}
+	}
+	recordStackLoad := func(off int16, sz asm.Size, reg asm.Register) {
+		for k := range stackVals {
+			if stackVals[k].valid && stackVals[k].off == off && stackVals[k].size == sz {
+				if stackVals[k].isConst {
+					return
+				}
+				stackVals[k] = stackValEntry{off: off, size: sz, fromLoad: true, reg: reg, valid: true}
+				return
+			}
+		}
+		slot := -1
+		for k := range stackVals {
+			if !stackVals[k].valid {
+				slot = k
+				break
+			}
+		}
+		if slot < 0 {
+			slot = stackValCursor
+			stackValCursor = (stackValCursor + 1) % len(stackVals)
+		}
+		stackVals[slot] = stackValEntry{off: off, size: sz, fromLoad: true, reg: reg, valid: true}
 	}
 	lookupStackVal := func(off int16, sz asm.Size) (stackValEntry, bool) {
 		for k := range stackVals {
@@ -4748,7 +4774,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			}
 		}
 
-		// Multi-instruction intra-block store-to-load forwarding on stack.
+		// Multi-instruction intra-block store-to-load and load-to-load forwarding on stack.
 		if class == asm.LdXClass && op.Mode() == asm.MemMode && inst.Src == asm.R10 && !pinned(i) {
 			if entry, ok := lookupStackVal(inst.Offset, op.Size()); ok {
 				if entry.isConst {
@@ -4773,7 +4799,7 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 						changed = true
 						continue
 					}
-				} else if op.Size() == asm.DWord {
+				} else if op.Size() == asm.DWord || entry.fromLoad {
 					if inst.Dst == entry.reg && canDrop(i) {
 						drop(i)
 						continue
@@ -4786,6 +4812,19 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 					changed = true
 					continue
 				}
+			}
+			// Record direct scalar stack loads so subsequent identical loads in
+			// the same straight-line block can reuse the loaded register without
+			// re-reading [r10+off]. Exclude pointer slots by requiring verifier-
+			// proven VerifierScalar post-state on fallthrough to i+1.
+			if inst.Dst <= asm.R9 && inst.Offset < 0 &&
+				int(inst.Offset) >= -isa.MaxStackBytes && int(inst.Offset)+op.Size().Sizeof() <= 0 &&
+				i+1 < n && insns[i+1].Symbol() == "" &&
+				attrs[i+1].Regs[inst.Dst].Initialized && attrs[i+1].Regs[inst.Dst].Class == VerifierScalar &&
+				!(canDrop(i) && attrs[i].LiveOutRegs&regMaskBit(inst.Dst) == 0) {
+				emit(inst)
+				recordStackLoad(inst.Offset, op.Size(), inst.Dst)
+				continue
 			}
 		}
 
