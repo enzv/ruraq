@@ -8911,14 +8911,18 @@ type seqLenBoundResult struct {
 }
 
 func staticSeqLenUpperBoundIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, depth int) (int64, bool) {
+	return staticSeqLenUpperBoundWithQueryIR(fn, id, seen, depth, nil)
+}
+
+func staticSeqLenUpperBoundWithQueryIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, depth int, q *loopPlanQuery) (int64, bool) {
 	if seen == nil {
 		seen = make(map[mir.ValueID]bool)
 	}
-	res := staticSeqLenUpperBoundMemoIR(fn, id, seen, make(map[mir.ValueID]seqLenBoundResult), depth)
+	res := staticSeqLenUpperBoundMemoIR(fn, id, seen, make(map[mir.ValueID]seqLenBoundResult), depth, q)
 	return res.val, res.ok
 }
 
-func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, memo map[mir.ValueID]seqLenBoundResult, depth int) seqLenBoundResult {
+func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.ValueID]bool, memo map[mir.ValueID]seqLenBoundResult, depth int, q *loopPlanQuery) seqLenBoundResult {
 	if fn == nil || id == mir.NoValue || depth > 96 {
 		return seqLenBoundResult{}
 	}
@@ -8946,7 +8950,7 @@ func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.Val
 	switch v.Def.Operation {
 	case mir.OpChangeType:
 		if len(v.Def.Args) == 1 {
-			out = staticSeqLenUpperBoundMemoIR(fn, v.Def.Args[0], seen, memo, depth+1)
+			out = staticSeqLenUpperBoundMemoIR(fn, v.Def.Args[0], seen, memo, depth+1, q)
 			return out
 		}
 	case mir.OpAlloc:
@@ -8972,16 +8976,16 @@ func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.Val
 					return out
 				}
 			}
-			out = staticSeqLenUpperBoundMemoIR(fn, v.Def.Args[0], seen, memo, depth+1)
+			out = staticSeqLenUpperBoundMemoIR(fn, v.Def.Args[0], seen, memo, depth+1, q)
 			return out
 		}
 	case mir.OpCall:
 		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) == 2 {
-			base := staticSeqLenUpperBoundMemoIR(fn, v.Def.Call.Args[0], seen, memo, depth+1)
+			base := staticSeqLenUpperBoundMemoIR(fn, v.Def.Call.Args[0], seen, memo, depth+1, q)
 			if !base.ok {
 				return seqLenBoundResult{}
 			}
-			add := staticSeqLenUpperBoundMemoIR(fn, v.Def.Call.Args[1], seen, memo, depth+1)
+			add := staticSeqLenUpperBoundMemoIR(fn, v.Def.Call.Args[1], seen, memo, depth+1, q)
 			if !add.ok {
 				return seqLenBoundResult{}
 			}
@@ -9000,7 +9004,7 @@ func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.Val
 			if phiEdgeDependsOnIR(fn, e.Value, id, 0) {
 				backEdges = append(backEdges, e.Value)
 			} else {
-				m := staticSeqLenUpperBoundMemoIR(fn, e.Value, seen, memo, depth+1)
+				m := staticSeqLenUpperBoundMemoIR(fn, e.Value, seen, memo, depth+1, q)
 				if !m.ok {
 					return seqLenBoundResult{}
 				}
@@ -9024,13 +9028,13 @@ func staticSeqLenUpperBoundMemoIR(fn *mir.Func, id mir.ValueID, seen map[mir.Val
 		}
 		// Loop-carried append phi: find a sibling shrinking string/slice phi or
 		// bounded induction phi in the same header block to bound total growth.
-		maxTrips, ok := headerLoopMaxTripsIR(fn, v.Def.Block)
+		maxTrips, ok := headerLoopMaxTripsWithQueryIR(fn, v.Def.Block, q)
 		if !ok || maxTrips < 0 || maxTrips > 256 {
 			return seqLenBoundResult{}
 		}
 		var maxDelta int64
 		for _, be := range backEdges {
-			d, ok := appendDeltaFromPhiIR(fn, be, id, 0)
+			d, ok := appendDeltaFromPhiWithQueryIR(fn, be, id, 0, q)
 			if !ok {
 				return seqLenBoundResult{}
 			}
@@ -9089,11 +9093,15 @@ type appendDeltaResult struct {
 }
 
 func appendDeltaFromPhiIR(fn *mir.Func, id, target mir.ValueID, depth int) (int64, bool) {
-	res := appendDeltaFromPhiMemoIR(fn, id, target, make(map[mir.ValueID]appendDeltaResult), make(map[mir.ValueID]bool))
-	return res.delta, res.ok
+	return appendDeltaFromPhiWithQueryIR(fn, id, target, depth, nil)
 }
 
-func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir.ValueID]appendDeltaResult, active map[mir.ValueID]bool) appendDeltaResult {
+func appendDeltaFromPhiWithQueryIR(fn *mir.Func, id, target mir.ValueID, _ int, q *loopPlanQuery) (int64, bool) {
+	r := appendDeltaFromPhiMemoIR(fn, id, target, make(map[mir.ValueID]appendDeltaResult), make(map[mir.ValueID]bool), q)
+	return r.delta, r.ok
+}
+
+func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir.ValueID]appendDeltaResult, active map[mir.ValueID]bool, q *loopPlanQuery) appendDeltaResult {
 	if id == target {
 		return appendDeltaResult{0, true}
 	}
@@ -9113,13 +9121,13 @@ func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir
 	switch v.Def.Operation {
 	case mir.OpChangeType:
 		if len(v.Def.Args) == 1 {
-			out = appendDeltaFromPhiMemoIR(fn, v.Def.Args[0], target, memo, active)
+			out = appendDeltaFromPhiMemoIR(fn, v.Def.Args[0], target, memo, active, q)
 		}
 	case mir.OpCall:
 		if v.Def.Call != nil && v.Def.Call.Builtin == "append" && len(v.Def.Call.Args) == 2 {
-			baseRes := appendDeltaFromPhiMemoIR(fn, v.Def.Call.Args[0], target, memo, active)
+			baseRes := appendDeltaFromPhiMemoIR(fn, v.Def.Call.Args[0], target, memo, active, q)
 			if baseRes.ok {
-				if addLen, ok := staticSeqLenUpperBoundIR(fn, v.Def.Call.Args[1], make(map[mir.ValueID]bool), 0); ok {
+				if addLen, ok := staticSeqLenUpperBoundWithQueryIR(fn, v.Def.Call.Args[1], make(map[mir.ValueID]bool), 0, q); ok {
 					out = appendDeltaResult{baseRes.delta + addLen, true}
 				}
 			}
@@ -9136,7 +9144,7 @@ func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir
 			if phiEdgeDependsOnStopIR(fn, e.Value, id, target) {
 				backEdges = append(backEdges, e.Value)
 			} else {
-				r := appendDeltaFromPhiMemoIR(fn, e.Value, target, memo, active)
+				r := appendDeltaFromPhiMemoIR(fn, e.Value, target, memo, active, q)
 				if !r.ok {
 					entryOK = false
 					break
@@ -9150,11 +9158,11 @@ func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir
 		if entryOK && hasEntry {
 			if len(backEdges) == 0 {
 				out = appendDeltaResult{entryDelta, true}
-			} else if innerTrips, ok := headerLoopMaxTripsIR(fn, v.Def.Block); ok && innerTrips >= 0 && innerTrips <= 32 {
+			} else if innerTrips, ok := headerLoopMaxTripsWithQueryIR(fn, v.Def.Block, q); ok && innerTrips >= 0 && innerTrips <= 32 {
 				var innerDelta int64
 				backOK := true
 				for _, be := range backEdges {
-					d, ok := appendDeltaFromPhiIR(fn, be, id, 0)
+					d, ok := appendDeltaFromPhiWithQueryIR(fn, be, id, 0, q)
 					if !ok {
 						backOK = false
 						break
@@ -9173,7 +9181,7 @@ func appendDeltaFromPhiMemoIR(fn *mir.Func, id, target mir.ValueID, memo map[mir
 	return out
 }
 
-func headerLoopMaxTripsIR(fn *mir.Func, header *mir.Block) (int64, bool) {
+func headerLoopMaxTripsWithQueryIR(fn *mir.Func, header *mir.Block, q *loopPlanQuery) (int64, bool) {
 	if fn == nil || header == nil {
 		return 0, false
 	}
@@ -9189,8 +9197,10 @@ func headerLoopMaxTripsIR(fn *mir.Func, header *mir.Block) (int64, bool) {
 			}
 		}
 	}
-	loops := PlanFunctionLoopsIR(fn, nil)
-	if nl := loops[header]; nl != nil && nl.Proven && nl.Plan.MaximumIterations >= 0 {
+	if q == nil {
+		q = newLoopPlanQuery(fn, nil)
+	}
+	if nl := q.prove(header); nl != nil && nl.Proven && nl.Plan.MaximumIterations >= 0 {
 		return int64(nl.Plan.MaximumIterations), true
 	}
 	return 0, false

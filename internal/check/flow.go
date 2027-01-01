@@ -10055,104 +10055,113 @@ type dynamicSliceProofResult struct {
 	ok    bool
 }
 
+type staticSliceLayoutResult struct {
+	layout StaticSliceLayout
+	ok     bool
+}
+
 func staticSliceLayoutOfIR(function *FunctionIR, value *ValueIR, _ map[ValueID]bool) (StaticSliceLayout, bool) {
 	if function == nil || value == nil {
 		return StaticSliceLayout{}, false
 	}
-	type res struct {
-		layout StaticSliceLayout
-		ok     bool
-	}
-	r := mir.EvalValue(function, value.ID, res{}, func(v *ValueIR, rec func(ValueID) res) res {
-		if v.Def == nil {
-			return res{}
-		}
-		switch v.Def.Operation {
-		case IROpAlloc:
-			pointer, ok := types.Unalias(v.Type).Underlying().(*types.Pointer)
-			if !ok {
-				return res{}
-			}
-			array, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Array)
-			if !ok || !isMemoryType(array.Elem()) {
-				return res{}
-			}
-			return res{StaticSliceLayout{Backing: v.ID, Element: array.Elem(), Length: array.Len(), Capacity: array.Len()}, true}
-		case IROpMakeSlice:
-			if len(v.Def.Args) < 2 {
-				return res{}
-			}
-			slice, ok := types.Unalias(v.Type).Underlying().(*types.Slice)
-			if !ok || !isMemoryType(slice.Elem()) {
-				return res{}
-			}
-			length, lok := constantInt64ValueIR(function.Value(v.Def.Args[0]))
-			capacity, cok := constantInt64ValueIR(function.Value(v.Def.Args[1]))
-			if !lok || !cok || length < 0 || capacity < length {
-				return res{}
-			}
-			return res{StaticSliceLayout{Backing: v.ID, Element: slice.Elem(), Length: length, Capacity: capacity}, true}
-		case IROpSlice:
-			if len(v.Def.Args) < 4 {
-				return res{}
-			}
-			br := rec(v.Def.Args[0])
-			if !br.ok {
-				return res{}
-			}
-			layout := br.layout
-			sliceType, ok := types.Unalias(v.Type).Underlying().(*types.Slice)
-			if !ok || !types.Identical(types.Unalias(sliceType.Elem()), types.Unalias(layout.Element)) {
-				return res{}
-			}
-			low, high, maximum := int64(0), layout.Length, layout.Capacity
-			var cok bool
-			if v.Def.Args[1] != NoValue {
-				if low, cok = constantInt64IR(function, v.Def.Args[1]); !cok {
-					return res{}
-				}
-			}
-			if v.Def.Args[2] != NoValue {
-				if high, cok = constantInt64IR(function, v.Def.Args[2]); !cok {
-					return res{}
-				}
-			}
-			if v.Def.Args[3] != NoValue {
-				if maximum, cok = constantInt64IR(function, v.Def.Args[3]); !cok {
-					return res{}
-				}
-			}
-			if low < 0 || low > high || high > maximum || maximum > layout.Capacity {
-				return res{}
-			}
-			layout.Offset += low
-			layout.Length = high - low
-			layout.Capacity = maximum - low
-			return res{layout, true}
-		case IROpCall:
-			if v.Def.Call != nil && v.Def.Call.Builtin == "append" {
-				if appended, ok := staticAppendLayoutForLowerIR(function, v.Def); ok {
-					return res{appended.Result, true}
-				}
-			}
-		case IROpConvert:
-			if len(v.Def.Args) == 1 {
-				source := function.Value(v.Def.Args[0])
-				if source == nil || !isStringType(source.Type) {
-					return res{}
-				}
-				sliceType, ok := types.Unalias(v.Type).Underlying().(*types.Slice)
-				if !ok || !isByteType(sliceType.Elem()) {
-					return res{}
-				}
-				if length, ok := exactStringLength(source); ok {
-					return res{StaticSliceLayout{Backing: v.ID, Element: sliceType.Elem(), Length: length, Capacity: length}, true}
-				}
-			}
-		}
-		return res{}
-	})
+	r := evalStaticSliceLayoutIR(function, value.ID)
 	return r.layout, r.ok
+}
+
+func evalStaticSliceLayoutIR(function *FunctionIR, root ValueID) staticSliceLayoutResult {
+	return mir.EvalValue(function, root, staticSliceLayoutResult{}, func(v *ValueIR, rec func(ValueID) staticSliceLayoutResult) staticSliceLayoutResult {
+		return evalStaticSliceLayoutStepIR(function, v, rec)
+	})
+}
+
+func evalStaticSliceLayoutStepIR(function *FunctionIR, v *ValueIR, rec func(ValueID) staticSliceLayoutResult) staticSliceLayoutResult {
+	if v == nil || v.Def == nil {
+		return staticSliceLayoutResult{}
+	}
+	switch v.Def.Operation {
+	case IROpAlloc:
+		pointer, ok := types.Unalias(v.Type).Underlying().(*types.Pointer)
+		if !ok {
+			return staticSliceLayoutResult{}
+		}
+		array, ok := types.Unalias(pointer.Elem()).Underlying().(*types.Array)
+		if !ok || !isMemoryType(array.Elem()) {
+			return staticSliceLayoutResult{}
+		}
+		return staticSliceLayoutResult{StaticSliceLayout{Backing: v.ID, Element: array.Elem(), Length: array.Len(), Capacity: array.Len()}, true}
+	case IROpMakeSlice:
+		if len(v.Def.Args) < 2 {
+			return staticSliceLayoutResult{}
+		}
+		slice, ok := types.Unalias(v.Type).Underlying().(*types.Slice)
+		if !ok || !isMemoryType(slice.Elem()) {
+			return staticSliceLayoutResult{}
+		}
+		length, lok := constantInt64ValueIR(function.Value(v.Def.Args[0]))
+		capacity, cok := constantInt64ValueIR(function.Value(v.Def.Args[1]))
+		if !lok || !cok || length < 0 || capacity < length {
+			return staticSliceLayoutResult{}
+		}
+		return staticSliceLayoutResult{StaticSliceLayout{Backing: v.ID, Element: slice.Elem(), Length: length, Capacity: capacity}, true}
+	case IROpSlice:
+		if len(v.Def.Args) < 4 {
+			return staticSliceLayoutResult{}
+		}
+		br := rec(v.Def.Args[0])
+		if !br.ok {
+			return staticSliceLayoutResult{}
+		}
+		layout := br.layout
+		sliceType, ok := types.Unalias(v.Type).Underlying().(*types.Slice)
+		if !ok || !types.Identical(types.Unalias(sliceType.Elem()), types.Unalias(layout.Element)) {
+			return staticSliceLayoutResult{}
+		}
+		low, high, maximum := int64(0), layout.Length, layout.Capacity
+		var cok bool
+		if v.Def.Args[1] != NoValue {
+			if low, cok = constantInt64IR(function, v.Def.Args[1]); !cok {
+				return staticSliceLayoutResult{}
+			}
+		}
+		if v.Def.Args[2] != NoValue {
+			if high, cok = constantInt64IR(function, v.Def.Args[2]); !cok {
+				return staticSliceLayoutResult{}
+			}
+		}
+		if v.Def.Args[3] != NoValue {
+			if maximum, cok = constantInt64IR(function, v.Def.Args[3]); !cok {
+				return staticSliceLayoutResult{}
+			}
+		}
+		if low < 0 || low > high || high > maximum || maximum > layout.Capacity {
+			return staticSliceLayoutResult{}
+		}
+		layout.Offset += low
+		layout.Length = high - low
+		layout.Capacity = maximum - low
+		return staticSliceLayoutResult{layout, true}
+	case IROpCall:
+		if v.Def.Call != nil && v.Def.Call.Builtin == "append" {
+			if appended, ok := staticAppendLayoutWithRecIR(function, v.Def, rec); ok {
+				return staticSliceLayoutResult{appended.Result, true}
+			}
+		}
+	case IROpConvert:
+		if len(v.Def.Args) == 1 {
+			source := function.Value(v.Def.Args[0])
+			if source == nil || !isStringType(source.Type) {
+				return staticSliceLayoutResult{}
+			}
+			sliceType, ok := types.Unalias(v.Type).Underlying().(*types.Slice)
+			if !ok || !isByteType(sliceType.Elem()) {
+				return staticSliceLayoutResult{}
+			}
+			if length, ok := exactStringLength(source); ok {
+				return staticSliceLayoutResult{StaticSliceLayout{Backing: v.ID, Element: sliceType.Elem(), Length: length, Capacity: length}, true}
+			}
+		}
+	}
+	return staticSliceLayoutResult{}
 }
 
 func ensureDynamicSliceBoundsIR(instruction *InstructionIR, analysis *functionAnalysis) (dynamicSliceProofIR, bool) {
@@ -10441,10 +10450,37 @@ func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (St
 	if function == nil || call == nil || call.Call == nil || call.Call.Builtin != "append" || len(call.Call.Args) == 0 {
 		return StaticAppendLayoutIR{}, false
 	}
-	base, ok := staticSliceLayoutOfIR(function, function.Value(call.Call.Args[0]), make(map[ValueID]bool))
-	if !ok || (!isScalar(base.Element) && !isDescriptorSliceElement(base.Element)) {
+	var out StaticAppendLayoutIR
+	var ok bool
+	// Route through a single query-scoped mir.EvalValue traversal starting at
+	// call.ID so active cycles through append/slice return conservative false.
+	if call.ID != NoValue && function.Value(call.ID) != nil {
+		mir.EvalValue(function, call.ID, staticSliceLayoutResult{}, func(v *ValueIR, rec func(ValueID) staticSliceLayoutResult) staticSliceLayoutResult {
+			if v.Def == call {
+				out, ok = staticAppendLayoutWithRecIR(function, call, rec)
+				if ok {
+					return staticSliceLayoutResult{out.Result, true}
+				}
+				return staticSliceLayoutResult{}
+			}
+			return evalStaticSliceLayoutStepIR(function, v, rec)
+		})
+		return out, ok
+	}
+	return staticAppendLayoutWithRecIR(function, call, func(id ValueID) staticSliceLayoutResult {
+		return evalStaticSliceLayoutIR(function, id)
+	})
+}
+
+func staticAppendLayoutWithRecIR(function *FunctionIR, call *InstructionIR, rec func(ValueID) staticSliceLayoutResult) (StaticAppendLayoutIR, bool) {
+	if function == nil || call == nil || call.Call == nil || call.Call.Builtin != "append" || len(call.Call.Args) == 0 {
 		return StaticAppendLayoutIR{}, false
 	}
+	baseRes := rec(call.Call.Args[0])
+	if !baseRes.ok || (!isScalar(baseRes.layout.Element) && !isDescriptorSliceElement(baseRes.layout.Element)) {
+		return StaticAppendLayoutIR{}, false
+	}
+	base := baseRes.layout
 	appended := StaticAppendLayoutIR{Base: base, Result: base}
 	if len(call.Call.Args) == 1 {
 		return appended, true
@@ -10455,13 +10491,13 @@ func staticAppendLayoutForLowerIR(function *FunctionIR, call *InstructionIR) (St
 			return StaticAppendLayoutIR{}, false
 		}
 		if sourceType, ok := types.Unalias(value.Type).Underlying().(*types.Slice); ok {
-			source, ok := staticSliceLayoutOfIR(function, value, make(map[ValueID]bool))
-			if !ok || !types.Identical(types.Unalias(sourceType.Elem()), types.Unalias(base.Element)) {
+			srcRes := rec(call.Call.Args[1])
+			if !srcRes.ok || !types.Identical(types.Unalias(sourceType.Elem()), types.Unalias(srcRes.layout.Element)) {
 				return StaticAppendLayoutIR{}, false
 			}
 			appended.FromSlice = true
-			appended.Source = source
-			appended.AppendSize = source.Length
+			appended.Source = srcRes.layout
+			appended.AppendSize = srcRes.layout.Length
 		} else {
 			appended.Values = append(appended.Values, call.Call.Args[1])
 			appended.AppendSize = 1

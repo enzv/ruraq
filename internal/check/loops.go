@@ -47,14 +47,27 @@ type loopGuard struct {
 	term  *mir.Inst
 }
 
-// PlanFunctionLoopsIR discovers every natural loop in function and attempts
-// to prove termination purely over MIR CFG and isa.Val abstract ranges.
-func PlanFunctionLoopsIR(function *mir.Func, analysis *mir.FunctionAnalysis) map[*mir.Block]*NaturalLoop {
-	if function == nil || len(function.Blocks) == 0 {
-		return nil
-	}
+type loopPlanQuery struct {
+	fn        *mir.Func
+	analysis  *mir.FunctionAnalysis
+	dominates func(*mir.Block, *mir.Block) bool
+	loops     map[*mir.Block]*NaturalLoop
+	reducible map[*mir.Block]bool
+	active    map[*mir.Block]bool
+	done      map[*mir.Block]bool
+}
+
+func newLoopPlanQuery(function *mir.Func, analysis *mir.FunctionAnalysis) *loopPlanQuery {
 	dominates := iterNumDominatesFunc(function)
-	loops := make(map[*mir.Block]*NaturalLoop)
+	q := &loopPlanQuery{
+		fn:        function,
+		analysis:  analysis,
+		dominates: dominates,
+		loops:     make(map[*mir.Block]*NaturalLoop),
+		reducible: make(map[*mir.Block]bool),
+		active:    make(map[*mir.Block]bool),
+		done:      make(map[*mir.Block]bool),
+	}
 	for _, header := range function.Blocks {
 		if header == nil || len(header.Predecessors) < 2 {
 			continue
@@ -85,18 +98,52 @@ func PlanFunctionLoopsIR(function *mir.Func, analysis *mir.FunctionAnalysis) map
 				bodyBlocks[b] = true
 			}
 		}
-		nl := &NaturalLoop{
+		q.loops[header] = &NaturalLoop{
 			Header:     header,
 			Preheaders: preheaders,
 			Latches:    latches,
 			BodyBlocks: bodyBlocks,
 		}
-		if reducible {
-			proveNaturalLoop(function, nl, dominates, analysis)
-		}
-		loops[header] = nl
+		q.reducible[header] = reducible
 	}
-	return loops
+	return q
+}
+
+func (q *loopPlanQuery) prove(header *mir.Block) *NaturalLoop {
+	if q == nil || header == nil {
+		return nil
+	}
+	nl := q.loops[header]
+	if nl == nil || q.done[header] {
+		return nl
+	}
+	if q.active[header] {
+		// Active cycle across mutually dependent loop/sequence bound queries:
+		// return conservative unknown without reentering proveNaturalLoop.
+		return nil
+	}
+	q.active[header] = true
+	defer delete(q.active, header)
+	if q.reducible[header] {
+		proveNaturalLoop(q.fn, nl, q.dominates, q.analysis, q)
+	}
+	q.done[header] = true
+	return nl
+}
+
+// PlanFunctionLoopsIR discovers every natural loop in function and runs
+// MIR CFG termination proofs under a single query-scoped cycle guard.
+func PlanFunctionLoopsIR(function *mir.Func, analysis *mir.FunctionAnalysis) map[*mir.Block]*NaturalLoop {
+	if function == nil || len(function.Blocks) == 0 {
+		return nil
+	}
+	q := newLoopPlanQuery(function, analysis)
+	for _, header := range function.Blocks {
+		if q.loops[header] != nil {
+			q.prove(header)
+		}
+	}
+	return q.loops
 }
 
 // ValidateFunctionLoopsIR verifies that every reachable natural loop in fn
@@ -181,6 +228,7 @@ func proveNaturalLoop(
 	nl *NaturalLoop,
 	dominates func(*mir.Block, *mir.Block) bool,
 	analysis *mir.FunctionAnalysis,
+	q *loopPlanQuery,
 ) {
 	guards := extractLoopGuards(fn, nl, dominates)
 	if len(guards) == 0 {
@@ -195,7 +243,7 @@ func proveNaturalLoop(
 	if proveHalvingOrDoublingLoop(fn, nl, guards, analysis) {
 		return
 	}
-	proveShrinkingSequenceLoop(fn, nl, guards, analysis)
+	proveShrinkingSequenceLoop(fn, nl, guards, analysis, q)
 }
 
 func extractLoopGuards(
@@ -1489,6 +1537,7 @@ func proveShrinkingSequenceLoop(
 	nl *NaturalLoop,
 	guards []loopGuard,
 	analysis *mir.FunctionAnalysis,
+	q *loopPlanQuery,
 ) bool {
 	phis := headerPhis(nl.Header)
 	var preheader *mir.Block
@@ -1515,7 +1564,7 @@ func proveShrinkingSequenceLoop(
 		if allShrink {
 			nl.Proven = true
 			if initID, ok := singlePreheaderValueIR(seqPhi, nl.BodyBlocks); ok {
-				if initLen, ok := staticSeqLenUpperBoundIR(fn, initID, make(map[mir.ValueID]bool), 0); ok && initLen >= 0 && initLen <= math.MaxInt32 {
+				if initLen, ok := staticSeqLenUpperBoundWithQueryIR(fn, initID, make(map[mir.ValueID]bool), 0, q); ok && initLen >= 0 && initLen <= math.MaxInt32 {
 					nl.Plan.HasStaticMaximum = true
 					nl.Plan.MaximumIterations = int(initLen)
 				} else if analysis != nil {

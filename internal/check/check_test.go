@@ -1930,3 +1930,156 @@ func TestIsNetConnType(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryTerminationCycleAndAcyclicReuse(t *testing.T) {
+	t.Parallel()
+	byteSlice := types.NewSlice(types.Typ[types.Byte])
+	intT := types.Typ[types.Int]
+	boolT := types.Typ[types.Bool]
+
+	newFn := func(name string) (*mir.Func, *mir.Block) {
+		fn := &mir.Func{Name: name, Values: []*mir.Value{{ID: mir.NoValue}}}
+		b := &mir.Block{Index: 0, Function: fn}
+		fn.Blocks = []*mir.Block{b}
+		return fn, b
+	}
+	addConst := func(fn *mir.Func, typ types.Type, val int64) mir.ValueID {
+		id := mir.ValueID(len(fn.Values))
+		fn.Values = append(fn.Values, &mir.Value{
+			ID: id, Kind: mir.ValConst, Type: typ, Const: constant.MakeInt64(val), Function: fn,
+		})
+		return id
+	}
+	addInst := func(fn *mir.Func, b *mir.Block, op mir.Op, typ types.Type) (*mir.Inst, mir.ValueID) {
+		id := mir.ValueID(len(fn.Values))
+		inst := &mir.Inst{ID: id, Block: b, Operation: op, Type: typ}
+		v := &mir.Value{ID: id, Kind: mir.ValInstr, Type: typ, Def: inst, Function: fn}
+		fn.Values = append(fn.Values, v)
+		b.Instructions = append(b.Instructions, inst)
+		return inst, id
+	}
+
+	// 1. Self-referential slice & append/slice mutual recursion must terminate conservatively.
+	t.Run("SelfAndMutualSliceAppendCycles", func(t *testing.T) {
+		fn, b := newFn("cycles")
+		selfSlice, selfID := addInst(fn, b, mir.OpSlice, byteSlice)
+		selfSlice.Args = []mir.ValueID{selfID, mir.NoValue, mir.NoValue, mir.NoValue}
+
+		mutSlice, mutSliceID := addInst(fn, b, mir.OpSlice, byteSlice)
+		mutAppend, mutAppendID := addInst(fn, b, mir.OpCall, byteSlice)
+		byteZero := addConst(fn, types.Typ[types.Byte], 0)
+		mutAppend.Call = &mir.CallCommon{Builtin: "append", Args: []mir.ValueID{mutSliceID, byteZero}}
+		mutSlice.Args = []mir.ValueID{mutAppendID, mir.NoValue, mir.NoValue, mir.NoValue}
+
+		if _, ok := staticSliceLayoutOfIR(fn, fn.Value(selfID), nil); ok {
+			t.Fatalf("self-referential slice unexpectedly proved static layout")
+		}
+		if _, ok := staticConstSeqLenIR(fn, selfID); ok {
+			t.Fatalf("self-referential slice unexpectedly proved constant length")
+		}
+		if _, ok := staticSliceLayoutOfIR(fn, fn.Value(mutSliceID), nil); ok {
+			t.Fatalf("mutual slice/append cycle unexpectedly proved static layout")
+		}
+		if _, ok := staticAppendLayoutForLowerIR(fn, mutAppend); ok {
+			t.Fatalf("mutual append/slice cycle unexpectedly proved static append layout")
+		}
+	})
+
+	// 2. Mutual loop-header cycle (PlanFunctionLoopsIR <-> headerLoopMaxTripsWithQueryIR)
+	// where a shrinking-sequence loop's init value is a loop-carried append phi
+	// referencing the same loop header must terminate without stack overflow.
+	t.Run("LoopPlanHeaderReentryCycle", func(t *testing.T) {
+		fn := &mir.Func{Name: "loop_reentry", Values: []*mir.Value{{ID: mir.NoValue}}}
+		entry := &mir.Block{Index: 0, Function: fn}
+		hdr := &mir.Block{Index: 1, Function: fn}
+		body := &mir.Block{Index: 2, Function: fn}
+		exit := &mir.Block{Index: 3, Function: fn}
+		fn.Blocks = []*mir.Block{entry, hdr, body, exit}
+		entry.Successors = []*mir.Block{hdr}
+		hdr.Predecessors = []*mir.Block{entry, body}
+		hdr.Successors = []*mir.Block{body, exit}
+		body.Predecessors = []*mir.Block{hdr}
+		body.Successors = []*mir.Block{hdr}
+		exit.Predecessors = []*mir.Block{hdr}
+
+		zero := addConst(fn, intT, 0)
+		one := addConst(fn, intT, 1)
+		eight := addConst(fn, intT, 8)
+		bZero := addConst(fn, types.Typ[types.Byte], 0)
+		mk, mkID := addInst(fn, entry, mir.OpMakeSlice, byteSlice)
+		mk.Args = []mir.ValueID{zero, eight}
+		entry.Instructions = append(entry.Instructions, &mir.Inst{Block: entry, Operation: mir.OpJump, Targets: []*mir.Block{hdr}})
+
+		// Loop-carried append phi in hdr whose back-edge appends to itself,
+		// AND a shrinking-sequence phi in the same hdr initialized from that phi.
+		accPhi, accID := addInst(fn, hdr, mir.OpPhi, byteSlice)
+		seqPhi, seqID := addInst(fn, hdr, mir.OpPhi, byteSlice)
+		lenCall, lenID := addInst(fn, hdr, mir.OpCall, intT)
+		lenCall.Call = &mir.CallCommon{Builtin: "len", Args: []mir.ValueID{seqID}}
+		cmp, cmpID := addInst(fn, hdr, mir.OpBinOp, boolT)
+		cmp.Token = token.GTR
+		cmp.Args = []mir.ValueID{lenID, zero}
+		hdr.Instructions = append(hdr.Instructions, &mir.Inst{Block: hdr, Operation: mir.OpIf, Args: []mir.ValueID{cmpID}, Targets: []*mir.Block{body, exit}})
+
+		appInst, appID := addInst(fn, body, mir.OpCall, byteSlice)
+		appInst.Call = &mir.CallCommon{Builtin: "append", Args: []mir.ValueID{accID, bZero}}
+		nextSeq, nextSeqID := addInst(fn, body, mir.OpSlice, byteSlice)
+		nextSeq.Args = []mir.ValueID{seqID, one, mir.NoValue, mir.NoValue}
+		body.Instructions = append(body.Instructions, &mir.Inst{Block: body, Operation: mir.OpJump, Targets: []*mir.Block{hdr}})
+		exit.Instructions = append(exit.Instructions, &mir.Inst{Block: exit, Operation: mir.OpReturn})
+
+		accPhi.PhiEdges = []mir.PhiEdge{{Pred: entry, Value: mkID}, {Pred: body, Value: appID}}
+		seqPhi.PhiEdges = []mir.PhiEdge{{Pred: entry, Value: accID}, {Pred: body, Value: nextSeqID}}
+
+		loops := PlanFunctionLoopsIR(fn, nil)
+		if loops[hdr] == nil {
+			t.Fatalf("expected natural loop at hdr")
+		}
+	})
+
+	// 3. Shared acyclic dependency + long chain + exact ordinary slice + parallel isolation.
+	t.Run("AcyclicExactSliceAndParallelIsolation", func(t *testing.T) {
+		fn, b := newFn("acyclic")
+		arrPtr := types.NewPointer(types.NewArray(types.Typ[types.Byte], 64))
+		_, allocID := addInst(fn, b, mir.OpAlloc, arrPtr)
+		zero := addConst(fn, intT, 0)
+		one := addConst(fn, intT, 1)
+		ten := addConst(fn, intT, 10)
+		baseSlice, baseID := addInst(fn, b, mir.OpSlice, byteSlice)
+		baseSlice.Args = []mir.ValueID{allocID, zero, ten, ten}
+
+		// Two sibling slices sharing baseID + a 40-deep acyclic chain.
+		sib1, sib1ID := addInst(fn, b, mir.OpSlice, byteSlice)
+		sib1.Args = []mir.ValueID{baseID, one, ten, ten}
+		sib2, sib2ID := addInst(fn, b, mir.OpSlice, byteSlice)
+		sib2.Args = []mir.ValueID{baseID, zero, ten, ten}
+		curID := sib2ID
+		for range 40 {
+			ch, nextID := addInst(fn, b, mir.OpSlice, byteSlice)
+			ch.Args = []mir.ValueID{curID, zero, ten, ten}
+			curID = nextID
+		}
+
+		// Run concurrently from multiple goroutines to verify zero shared mutable state.
+		done := make(chan struct{}, 8)
+		for range 8 {
+			go func() {
+				defer func() { done <- struct{}{} }()
+				l1, ok1 := staticSliceLayoutOfIR(fn, fn.Value(sib1ID), nil)
+				l2, ok2 := staticSliceLayoutOfIR(fn, fn.Value(curID), nil)
+				n2, okN := staticConstSeqLenIR(fn, curID)
+				if !ok1 || l1.Length != 9 || l1.Backing != allocID {
+					t.Errorf("sib1 layout = (%+v, %v), want len=9 backing=%d", l1, ok1, allocID)
+					return
+				}
+				if !ok2 || l2.Length != 10 || !okN || n2 != 10 {
+					t.Errorf("chain layout = (%+v, %v) len=(%d, %v), want 10", l2, ok2, n2, okN)
+					return
+				}
+			}()
+		}
+		for range 8 {
+			<-done
+		}
+	})
+}

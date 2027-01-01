@@ -484,71 +484,81 @@ func staticConstIntOrLenIR(fn *mir.Func, id mir.ValueID) (int64, bool) {
 }
 
 func staticConstSeqLenIR(fn *mir.Func, id mir.ValueID) (int64, bool) {
-	v := fn.Value(id)
-	if v == nil {
+	if fn == nil {
 		return 0, false
 	}
-	if v.Kind == mir.ValConst && v.Const != nil && v.Const.Kind() == constant.String {
-		return int64(len(constant.StringVal(v.Const))), true
+	type seqLenRes struct {
+		n  int64
+		ok bool
 	}
-	if v.IsNil() {
-		if _, ok := types.Unalias(v.Type).Underlying().(*types.Slice); ok {
-			return 0, true
+	r := mir.EvalValue(fn, id, seqLenRes{}, func(v *mir.Value, rec func(mir.ValueID) seqLenRes) seqLenRes {
+		if v == nil {
+			return seqLenRes{}
 		}
-	}
-	if layout, ok := staticSliceLayoutOfIR(fn, v, nil); ok {
-		return layout.Length, true
-	}
-	if v.Def != nil {
-		switch v.Def.Operation {
-		case mir.OpChangeType:
-			if len(v.Def.Args) == 1 {
-				return staticConstSeqLenIR(fn, v.Def.Args[0])
+		if v.Kind == mir.ValConst && v.Const != nil && v.Const.Kind() == constant.String {
+			return seqLenRes{int64(len(constant.StringVal(v.Const))), true}
+		}
+		if v.IsNil() {
+			if _, ok := types.Unalias(v.Type).Underlying().(*types.Slice); ok {
+				return seqLenRes{0, true}
 			}
-		case mir.OpSlice:
-			if len(v.Def.Args) >= 1 {
-				base := fn.Value(v.Def.Args[0])
-				if base == nil || base.Type == nil {
-					return 0, false
+		}
+		if layout, ok := staticSliceLayoutOfIR(fn, v, nil); ok {
+			return seqLenRes{layout.Length, true}
+		}
+		if v.Def != nil {
+			switch v.Def.Operation {
+			case mir.OpChangeType:
+				if len(v.Def.Args) == 1 {
+					return rec(v.Def.Args[0])
 				}
-				var baseLen int64
-				var haveBase bool
-				if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
-					if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+			case mir.OpSlice:
+				if len(v.Def.Args) >= 1 {
+					base := fn.Value(v.Def.Args[0])
+					if base == nil || base.Type == nil {
+						return seqLenRes{}
+					}
+					var baseLen int64
+					var haveBase bool
+					if ptr, ok := types.Unalias(base.Type).Underlying().(*types.Pointer); ok {
+						if arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array); ok {
+							baseLen = arr.Len()
+							haveBase = true
+						}
+					} else if arr, ok := types.Unalias(base.Type).Underlying().(*types.Array); ok {
 						baseLen = arr.Len()
 						haveBase = true
+					} else {
+						br := rec(v.Def.Args[0])
+						baseLen, haveBase = br.n, br.ok
 					}
-				} else if arr, ok := types.Unalias(base.Type).Underlying().(*types.Array); ok {
-					baseLen = arr.Len()
-					haveBase = true
-				} else {
-					baseLen, haveBase = staticConstSeqLenIR(fn, v.Def.Args[0])
-				}
-				if haveBase {
-					low := int64(0)
-					if len(v.Def.Args) >= 2 && v.Def.Args[1] != mir.NoValue {
-						c, ok := mir.ConstantInt64(fn, v.Def.Args[1])
-						if !ok || c < 0 {
-							return 0, false
+					if haveBase {
+						low := int64(0)
+						if len(v.Def.Args) >= 2 && v.Def.Args[1] != mir.NoValue {
+							c, ok := mir.ConstantInt64(fn, v.Def.Args[1])
+							if !ok || c < 0 {
+								return seqLenRes{}
+							}
+							low = c
 						}
-						low = c
-					}
-					high := baseLen
-					if len(v.Def.Args) >= 3 && v.Def.Args[2] != mir.NoValue {
-						c, ok := mir.ConstantInt64(fn, v.Def.Args[2])
-						if !ok || c < low || c > baseLen {
-							return 0, false
+						high := baseLen
+						if len(v.Def.Args) >= 3 && v.Def.Args[2] != mir.NoValue {
+							c, ok := mir.ConstantInt64(fn, v.Def.Args[2])
+							if !ok || c < low || c > baseLen {
+								return seqLenRes{}
+							}
+							high = c
 						}
-						high = c
-					}
-					if high >= low {
-						return high - low, true
+						if high >= low {
+							return seqLenRes{high - low, true}
+						}
 					}
 				}
 			}
 		}
-	}
-	return 0, false
+		return seqLenRes{}
+	})
+	return r.n, r.ok
 }
 
 func peelNaturalLoopIR(module *mir.Module, fn *mir.Func, nl *NaturalLoop, trips int) bool {
