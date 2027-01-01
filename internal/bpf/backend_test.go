@@ -1182,3 +1182,149 @@ func TestActiveUnwindAndHasUnwindInsns74(t *testing.T) {
 		t.Fatalf("emitActiveUnwind(7.4) = %v, want trailing bpf_prog_unwind", b74.code)
 	}
 }
+
+func TestLowerPhiParallelCopiesCyclesAndMix(t *testing.T) {
+	u64 := types.Typ[types.Uint64]
+
+	makeBackend := func(regs map[ValueID]asm.Register, slots map[ValueID]int16, maxID ValueID) *backend {
+		fn := &FunctionIR{Values: make([]*ValueIR, maxID+1)}
+		for id := ValueID(1); id <= maxID; id++ {
+			fn.Values[id] = &ValueIR{ID: id, Kind: ValInstr, Type: u64, Function: fn}
+		}
+		return &backend{
+			irFunction:  fn,
+			registersIR: regs,
+			slotsIR:     slots,
+		}
+	}
+
+	runCode := func(t *testing.T, insns asm.Instructions, init func(*isa.VMState)) isa.VMState {
+		t.Helper()
+		prog := append(append(asm.Instructions(nil), insns...), asm.Mov.Imm(asm.R0, 0), asm.Return())
+		var st isa.VMState
+		st.Regs[asm.R10] = isa.MaxStackBytes
+		init(&st)
+		if err := isa.Interpret(prog, &st, 128); err != nil {
+			t.Fatalf("isa.Interpret failed: %v\n%s", err, prog)
+		}
+		return st
+	}
+
+	writeSlot := func(st *isa.VMState, off int16, val uint64) {
+		addr := isa.MaxStackBytes + int(off)
+		for i := range 8 {
+			st.Stack[addr+i] = byte(val >> (8 * i))
+		}
+	}
+	readSlot := func(st *isa.VMState, off int16) uint64 {
+		addr := isa.MaxStackBytes + int(off)
+		var v uint64
+		for i := range 8 {
+			v |= uint64(st.Stack[addr+i]) << (8 * i)
+		}
+		return v
+	}
+
+	t.Run("TwoCycleRegSwap", func(t *testing.T) {
+		b := makeBackend(map[ValueID]asm.Register{1: asm.R6, 2: asm.R7}, nil, 2)
+		if err := b.emitPhiParallelCopies([]phiEdgeCopy{{destination: 1, source: 2}, {destination: 2, source: 1}}); err != nil {
+			t.Fatal(err)
+		}
+		st := runCode(t, b.code, func(s *isa.VMState) {
+			s.Regs[asm.R6] = 0x1111
+			s.Regs[asm.R7] = 0x2222
+		})
+		if st.Regs[asm.R6] != 0x2222 || st.Regs[asm.R7] != 0x1111 {
+			t.Fatalf("2-cycle swap got R6=%#x R7=%#x, want 0x2222, 0x1111\n%s", st.Regs[asm.R6], st.Regs[asm.R7], b.code)
+		}
+	})
+
+	t.Run("ThreeCycleRegRotation", func(t *testing.T) {
+		b := makeBackend(map[ValueID]asm.Register{1: asm.R6, 2: asm.R7, 3: asm.R8}, nil, 3)
+		if err := b.emitPhiParallelCopies([]phiEdgeCopy{
+			{destination: 1, source: 2},
+			{destination: 2, source: 3},
+			{destination: 3, source: 1},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st := runCode(t, b.code, func(s *isa.VMState) {
+			s.Regs[asm.R6] = 10
+			s.Regs[asm.R7] = 20
+			s.Regs[asm.R8] = 30
+		})
+		if st.Regs[asm.R6] != 20 || st.Regs[asm.R7] != 30 || st.Regs[asm.R8] != 10 {
+			t.Fatalf("3-cycle rotation got (%d,%d,%d), want (20,30,10)\n%s", st.Regs[asm.R6], st.Regs[asm.R7], st.Regs[asm.R8], b.code)
+		}
+	})
+
+	t.Run("TwoDisjointCyclesRegAndSlot", func(t *testing.T) {
+		b := makeBackend(
+			map[ValueID]asm.Register{1: asm.R6, 2: asm.R7},
+			map[ValueID]int16{3: -8, 4: -16},
+			4,
+		)
+		if err := b.emitPhiParallelCopies([]phiEdgeCopy{
+			{destination: 1, source: 2},
+			{destination: 2, source: 1},
+			{destination: 3, source: 4},
+			{destination: 4, source: 3},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st := runCode(t, b.code, func(s *isa.VMState) {
+			s.Regs[asm.R6] = 1
+			s.Regs[asm.R7] = 2
+			writeSlot(s, -8, 300)
+			writeSlot(s, -16, 400)
+		})
+		if st.Regs[asm.R6] != 2 || st.Regs[asm.R7] != 1 || readSlot(&st, -8) != 400 || readSlot(&st, -16) != 300 {
+			t.Fatalf("disjoint cycles failed: R6=%d R7=%d s-8=%d s-16=%d\n%s", st.Regs[asm.R6], st.Regs[asm.R7], readSlot(&st, -8), readSlot(&st, -16), b.code)
+		}
+	})
+
+	t.Run("FanOutFromCycleAndTail", func(t *testing.T) {
+		// R6 <-> R7 cycle plus R8 <- R6 fan-out and R9 <- R8 tail.
+		b := makeBackend(map[ValueID]asm.Register{1: asm.R6, 2: asm.R7, 3: asm.R8, 4: asm.R9}, nil, 4)
+		if err := b.emitPhiParallelCopies([]phiEdgeCopy{
+			{destination: 1, source: 2},
+			{destination: 2, source: 1},
+			{destination: 3, source: 1},
+			{destination: 4, source: 3},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st := runCode(t, b.code, func(s *isa.VMState) {
+			s.Regs[asm.R6] = 10
+			s.Regs[asm.R7] = 20
+			s.Regs[asm.R8] = 30
+			s.Regs[asm.R9] = 40
+		})
+		if st.Regs[asm.R6] != 20 || st.Regs[asm.R7] != 10 || st.Regs[asm.R8] != 10 || st.Regs[asm.R9] != 30 {
+			t.Fatalf("fan-out+cycle got (%d,%d,%d,%d), want (20,10,10,30)\n%s", st.Regs[asm.R6], st.Regs[asm.R7], st.Regs[asm.R8], st.Regs[asm.R9], b.code)
+		}
+	})
+
+	t.Run("MixedRegAndSlotCycleWithDistinctValueIDs", func(t *testing.T) {
+		// Value 1 (R6) <- Value 4 (slot -8), Value 3 (slot -8) <- Value 2 (R6).
+		// Distinct ValueIDs aliasing the same physical locations MUST still detect the cycle!
+		b := makeBackend(
+			map[ValueID]asm.Register{1: asm.R6, 2: asm.R6},
+			map[ValueID]int16{3: -8, 4: -8},
+			4,
+		)
+		if err := b.emitPhiParallelCopies([]phiEdgeCopy{
+			{destination: 1, source: 4},
+			{destination: 3, source: 2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		st := runCode(t, b.code, func(s *isa.VMState) {
+			s.Regs[asm.R6] = 0xaaaa
+			writeSlot(s, -8, 0xbbbb)
+		})
+		if st.Regs[asm.R6] != 0xbbbb || readSlot(&st, -8) != 0xaaaa {
+			t.Fatalf("mixed reg/slot aliased cycle failed: R6=%#x slot=%#x\n%s", st.Regs[asm.R6], readSlot(&st, -8), b.code)
+		}
+	})
+}

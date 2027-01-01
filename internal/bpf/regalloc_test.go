@@ -123,8 +123,8 @@ func TestAllocateScalarsTracksImplicitPacketRootAndClosureCaptures(t *testing.T)
 	captured := addInstr(IROpBinOp, u32)
 	// 4: closure := MakeClosure(fn, captured)
 	closure := addInstr(IROpMakeClosure, fnSig, captured.ID, captured.ID)
-	// 5: midPhi := Phi(...) defined after sub and closure, before derived uses.
-	midPhi := addInstr(IROpPhi, u32)
+	// 5: midPhi := Phi(...) (pointer phi stays stack-allocated) defined after sub and closure, before derived uses.
+	midPhi := addInstr(IROpPhi, types.NewPointer(u32))
 	// 6: midScalar := uint32(...) computed between MakeClosure and call(closure).
 	midScalar := addInstr(IROpBinOp, u32)
 	// 7: idx := IndexAddr(sub, 3) -> lowers by reading pkt (view.root).

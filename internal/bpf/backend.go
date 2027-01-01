@@ -1137,9 +1137,25 @@ type backendMetrics struct {
 	refine                    RefineDiagnostics
 }
 
+type phiLocKind uint8
+
+const (
+	phiLocExpr phiLocKind = iota
+	phiLocReg
+	phiLocSlot
+)
+
+type phiLoc struct {
+	kind phiLocKind
+	reg  asm.Register
+	slot int16
+}
+
 type phiEdgeCopy struct {
 	destination ValueID
 	source      ValueID
+	dstLoc      phiLoc
+	srcLoc      phiLoc
 	scratch     bool
 }
 
@@ -5267,6 +5283,172 @@ func (b *backend) scratchpadAlloc(allocation *InstructionIR) (scratchpadLocal, b
 	return local, ok
 }
 
+func (b *backend) phiDestLocationOf(id ValueID) phiLoc {
+	if reg, ok := b.registersIR[id]; ok {
+		return phiLoc{kind: phiLocReg, reg: reg}
+	}
+	if slot, ok := b.slotsIR[id]; ok {
+		return phiLoc{kind: phiLocSlot, slot: slot}
+	}
+	return phiLoc{kind: phiLocExpr}
+}
+
+func (b *backend) phiSourceLocationOf(id ValueID) phiLoc {
+	irValue := b.irValue(id)
+	if irValue == nil {
+		return phiLoc{kind: phiLocExpr}
+	}
+	if len(b.deferOverrides[id]) != 0 {
+		return phiLoc{kind: phiLocExpr}
+	}
+	if b.goMaps != nil && b.goMaps.persistent != nil {
+		if global := check.PersistentGlobalForValueIR(b.goMaps.persistent, b.irFunction, id); global != nil {
+			isInnerMapResult := irValue.Def != nil && b.mapResources[global.Name].InnerMap != nil
+			if !isInnerMapResult {
+				if _, isMapVal := check.MapResourceType(irValue.Type, b.packagePath); isMapVal || check.MapParameterType(irValue.Type) || isChannelType(irValue.Type) {
+					return phiLoc{kind: phiLocExpr}
+				}
+			}
+		}
+	}
+	if isChannelType(irValue.Type) && b.channels != nil {
+		if resolution := channelResolveIR(b.channels, b.irFunction, id); resolution.Ok {
+			return phiLoc{kind: phiLocExpr}
+		}
+	}
+	if global := irValue.Global; irValue.Kind == ValGlobal && global != nil && b.globals != nil {
+		if _, found := b.globals.Address(global); found {
+			return phiLoc{kind: phiLocExpr}
+		}
+	}
+	if irValue.Kind == ValConst {
+		return phiLoc{kind: phiLocExpr}
+	}
+	if irValue.Def != nil && irValue.Def.Operation == IROpAlloc {
+		if _, found := b.localsIR[id]; found {
+			return phiLoc{kind: phiLocExpr}
+		}
+	}
+	if _, ok := b.aggregatesIR[id]; ok {
+		return phiLoc{kind: phiLocExpr}
+	}
+	if reg, ok := b.registersIR[id]; ok {
+		return phiLoc{kind: phiLocReg, reg: reg}
+	}
+	if slot, ok := b.slotsIR[id]; ok {
+		return phiLoc{kind: phiLocSlot, slot: slot}
+	}
+	return phiLoc{kind: phiLocExpr}
+}
+
+func (b *backend) emitPhiParallelCopies(rawCopies []phiEdgeCopy) error {
+	if len(rawCopies) == 0 {
+		return nil
+	}
+	copies := make([]phiEdgeCopy, 0, len(rawCopies))
+	remainingUses := make(map[phiLoc]int, len(rawCopies))
+	for _, c := range rawCopies {
+		dstVal := b.irValue(c.destination)
+		if dstVal == nil {
+			return FormatError("cannot store missing IR value %d", c.destination)
+		}
+		dstLoc := b.phiDestLocationOf(c.destination)
+		if dstLoc.kind == phiLocExpr {
+			if len(dstVal.Users) == 0 && (isScalar(dstVal.Type) || isPointerType(dstVal.Type) || isErrorType(dstVal.Type)) {
+				continue
+			}
+			return FormatError("IR value %d has no backend register or stack slot", c.destination)
+		}
+		srcLoc := b.phiSourceLocationOf(c.source)
+		if dstLoc == srcLoc {
+			srcVal := b.irValue(c.source)
+			if srcVal != nil && types.Identical(srcVal.Type, dstVal.Type) {
+				continue
+			}
+		}
+		c.dstLoc = dstLoc
+		c.srcLoc = srcLoc
+		copies = append(copies, c)
+		if srcLoc.kind != phiLocExpr {
+			remainingUses[srcLoc]++
+		}
+	}
+
+	for len(copies) != 0 {
+		ready := -1
+		for idx, c := range copies {
+			if remainingUses[c.dstLoc] == 0 {
+				ready = idx
+				break
+			}
+		}
+		if ready < 0 {
+			for _, c := range copies {
+				if c.scratch {
+					return FormatError("ruraq: overlapping phi parallel-copy scratch cycles")
+				}
+			}
+			c0 := copies[0]
+			switch c0.dstLoc.kind {
+			case phiLocReg:
+				b.emit(asm.Mov.Reg(asm.R5, c0.dstLoc.reg))
+			case phiLocSlot:
+				b.emit(asm.LoadMem(asm.R5, asm.R10, c0.dstLoc.slot, asm.DWord))
+			default:
+				return FormatError("ruraq: unexpected non-storage phi cycle target %d", c0.destination)
+			}
+			for idx := range copies {
+				if !copies[idx].scratch && copies[idx].srcLoc == c0.dstLoc {
+					copies[idx].scratch = true
+					remainingUses[c0.dstLoc]--
+				}
+			}
+			continue
+		}
+
+		c := copies[ready]
+		dstVal := b.irValue(c.destination)
+		if c.scratch {
+			switch c.dstLoc.kind {
+			case phiLocReg:
+				b.emit(asm.Mov.Reg(c.dstLoc.reg, asm.R5))
+				b.normalize(c.dstLoc.reg, dstVal.Type)
+			case phiLocSlot:
+				b.emit(asm.Mov.Reg(asm.R0, asm.R5))
+				if err := b.storeIR(c.destination, asm.R0); err != nil {
+					return err
+				}
+			}
+		} else {
+			switch c.dstLoc.kind {
+			case phiLocReg:
+				if err := b.loadIR(c.source, c.dstLoc.reg); err != nil {
+					return err
+				}
+				b.normalize(c.dstLoc.reg, dstVal.Type)
+			case phiLocSlot:
+				srcVal := b.irValue(c.source)
+				if c.srcLoc.kind == phiLocReg && srcVal != nil && types.Identical(srcVal.Type, dstVal.Type) &&
+					scalarWidth(dstVal.Type) == 64 {
+					b.emit(asm.StoreMem(asm.R10, c.dstLoc.slot, c.srcLoc.reg, asm.DWord))
+				} else {
+					if err := b.loadIR(c.source, asm.R0); err != nil {
+						return err
+					}
+					if err := b.storeIR(c.destination, asm.R0); err != nil {
+						return err
+					}
+				}
+			}
+			if c.srcLoc.kind != phiLocExpr {
+				remainingUses[c.srcLoc]--
+			}
+		}
+		copies = append(copies[:ready], copies[ready+1:]...)
+	}
+	return nil
+}
+
 func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 	if block == nil || predecessor == nil || block.Function != predecessor.Function {
 		return FormatError("ruraq: inconsistent IR predecessor")
@@ -5389,47 +5571,8 @@ func (b *backend) lowerPhiCopies(block, predecessor *BlockIR) error {
 		}
 	}
 
-	remainingUses := make(map[ValueID]int, len(copies))
-	for _, copy := range copies {
-		if !copy.scratch {
-			remainingUses[copy.source]++
-		}
-	}
-	for len(copies) != 0 {
-		ready := -1
-		for copyIndex, copy := range copies {
-			if remainingUses[copy.destination] == 0 {
-				ready = copyIndex
-				break
-			}
-		}
-		if ready < 0 {
-			copy := copies[0]
-			if err := b.loadIR(copy.destination, asm.R5); err != nil {
-				return err
-			}
-			for copyIndex := range copies {
-				if !copies[copyIndex].scratch && copies[copyIndex].source == copy.destination {
-					copies[copyIndex].scratch = true
-					remainingUses[copy.destination]--
-				}
-			}
-			continue
-		}
-
-		copy := copies[ready]
-		if copy.scratch {
-			b.emit(asm.Mov.Reg(asm.R0, asm.R5))
-		} else {
-			if err := b.loadIR(copy.source, asm.R0); err != nil {
-				return err
-			}
-			remainingUses[copy.source]--
-		}
-		if err := b.storeIR(copy.destination, asm.R0); err != nil {
-			return err
-		}
-		copies = append(copies[:ready], copies[ready+1:]...)
+	if err := b.emitPhiParallelCopies(copies); err != nil {
+		return err
 	}
 
 	for _, phi := range block.Instructions {

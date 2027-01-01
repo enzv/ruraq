@@ -457,7 +457,8 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			}
 			scalarOrRingbuf := isScalar(value.Type) || isRingbufReserveCall(value)
 			ptrReg := isPointerType(value.Type) && instruction.Operation != IROpPhi
-			if instruction.Operation != IROpPhi && (scalarOrRingbuf || ptrReg) {
+			scalarPhi := instruction.Operation == IROpPhi && isScalar(value.Type)
+			if (instruction.Operation != IROpPhi && (scalarOrRingbuf || ptrReg)) || scalarPhi {
 				regEligible[value.ID] = true
 			}
 			values = append(values, value.ID)

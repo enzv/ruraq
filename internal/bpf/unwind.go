@@ -545,20 +545,20 @@ func (b *backend) lowerBPFLoopHeader(scope *iterNumScope) error {
 	exitTarget := b.edgeTargetIR(loop.Header, loop.Exit)
 
 	// Compute nr_loops = end - start (+1 if inclusive). Skip bpf_loop if <= 0.
-	if err := b.loadIR(loop.Start, asm.R6); err != nil {
+	if err := b.loadIR(loop.Start, asm.R5); err != nil {
 		return err
 	}
 	if err := b.loadIR(loop.End, asm.R1); err != nil {
 		return err
 	}
-	b.emit(asm.Sub.Reg(asm.R1, asm.R6))
+	b.emit(asm.Sub.Reg(asm.R1, asm.R5))
 	if loop.EndInclusive {
 		b.emit(asm.Add.Imm(asm.R1, 1))
 	}
 	b.emit(asm.JSLE.Imm(asm.R1, 0, exitTarget))
 
 	// Pack ctx struct on parent stack: [0]=start, [8..]=liveIns, [..]=carriedPhis.
-	b.emit(asm.StoreMem(asm.R10, scope.slotOff, asm.R6, asm.DWord))
+	b.emit(asm.StoreMem(asm.R10, scope.slotOff, asm.R5, asm.DWord))
 	for i, id := range scope.liveIns {
 		if err := b.loadIR(id, asm.R0); err != nil {
 			return err
