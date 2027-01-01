@@ -926,6 +926,15 @@ var abstractRewriteRules = []abstractRule{
 		replace: []abstractInsn{{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 1}},
 	},
 	{
+		name:    "abs-mov32-and32-imm",
+		precond: rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.Mov.Op32(asm.RegSource), dst: 0, src: 0},
+			{op: asm.And.Op32(asm.ImmSource), dst: 0, constBindID: 1},
+		},
+		replace: []abstractInsn{{op: asm.And.Op32(asm.ImmSource), dst: 0, constBindID: 1}},
+	},
+	{
 		name:    "abs-mov-mov-overwrite",
 		precond: rulePrecond{scalarOnlyMask: 1 << 0},
 		pattern: []abstractInsn{
@@ -1007,6 +1016,16 @@ var abstractRewriteRules = []abstractRule{
 			{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 2},
 		},
 		replace: []abstractInsn{{op: asm.And.Op(asm.ImmSource), dst: 0, constBindID: 3}},
+	},
+	{
+		name:      "and32-and32-imm",
+		constFold: constFoldAndInt32,
+		precond:   rulePrecond{scalarOnlyMask: 1 << 0},
+		pattern: []abstractInsn{
+			{op: asm.And.Op32(asm.ImmSource), dst: 0, constBindID: 1},
+			{op: asm.And.Op32(asm.ImmSource), dst: 0, constBindID: 2},
+		},
+		replace: []abstractInsn{{op: asm.And.Op32(asm.ImmSource), dst: 0, constBindID: 3}},
 	},
 	{
 		name:      "or-or-imm",

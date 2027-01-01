@@ -1491,3 +1491,85 @@ func TestKnownZeroAND32Elision(t *testing.T) {
 		}
 	})
 }
+
+func TestSuperoptALU32MaskRulesEquivalenceAndSafety(t *testing.T) {
+	boundaryMasks := []int32{0, 1, 0x7f, 0x80, 0xff, 0xffff, 0x7fffffff, -0x80000000, -1}
+	inputs := []uint64{0, 1, 0x7f, 0x80, 0xff, 0x100, 0x7fffffff, 0x80000000, 0xffffffff, 0xdeadbeef12345678, ^uint64(0)}
+
+	mkScalarAttrs := func(n int) []isa.InsnAttr {
+		attrs := make([]isa.InsnAttr, n)
+		for i := range attrs {
+			attrs[i].Regs[asm.R0] = isa.ScalarRegAttr()
+			attrs[i].LiveOutRegs = isa.RegMaskBit(asm.R0)
+		}
+		return attrs
+	}
+
+	// abs-mov32-and32-imm across all 32-bit boundary masks (including sign-bit masks).
+	for _, m := range boundaryMasks {
+		seq := asm.Instructions{
+			asm.Mov.Reg32(asm.R0, asm.R0),
+			asm.And.Imm32(asm.R0, m),
+		}
+		out, applied := ApplySuperopt(seq, mkScalarAttrs(len(seq)), nil)
+		if applied != 1 || len(out) != 1 || out[0].OpCode != asm.And.Op32(asm.ImmSource) {
+			t.Fatalf("abs-mov32-and32-imm mask=%#x: applied=%d out=%v", uint32(m), applied, out)
+		}
+		origProg := append(append(asm.Instructions(nil), seq...), asm.Return())
+		optProg := append(append(asm.Instructions(nil), out...), asm.Return())
+		for _, in := range inputs {
+			var s1, s2 isa.VMState
+			s1.Regs[asm.R0], s2.Regs[asm.R0] = in, in
+			if err := isa.Interpret(origProg, &s1, 16); err != nil {
+				t.Fatal(err)
+			}
+			if err := isa.Interpret(optProg, &s2, 16); err != nil {
+				t.Fatal(err)
+			}
+			if s1.Regs[asm.R0] != s2.Regs[asm.R0] {
+				t.Fatalf("abs-mov32-and32-imm mask=%#x in=%#x: orig=%#x != opt=%#x", uint32(m), in, s1.Regs[asm.R0], s2.Regs[asm.R0])
+			}
+		}
+	}
+
+	// and32-and32-imm across all pairs of boundary masks (including narrowing order 0xffff -> 0xff).
+	for _, m1 := range boundaryMasks {
+		for _, m2 := range boundaryMasks {
+			seq := asm.Instructions{
+				asm.And.Imm32(asm.R0, m1),
+				asm.And.Imm32(asm.R0, m2),
+			}
+			out, applied := ApplySuperopt(seq, mkScalarAttrs(len(seq)), nil)
+			if applied != 1 || len(out) != 1 || out[0].OpCode != asm.And.Op32(asm.ImmSource) {
+				t.Fatalf("and32-and32-imm m1=%#x m2=%#x: applied=%d out=%v", uint32(m1), uint32(m2), applied, out)
+			}
+			origProg := append(append(asm.Instructions(nil), seq...), asm.Return())
+			optProg := append(append(asm.Instructions(nil), out...), asm.Return())
+			for _, in := range inputs {
+				var s1, s2 isa.VMState
+				s1.Regs[asm.R0], s2.Regs[asm.R0] = in, in
+				if err := isa.Interpret(origProg, &s1, 16); err != nil {
+					t.Fatal(err)
+				}
+				if err := isa.Interpret(optProg, &s2, 16); err != nil {
+					t.Fatal(err)
+				}
+				if s1.Regs[asm.R0] != s2.Regs[asm.R0] {
+					t.Fatalf("and32-and32-imm m1=%#x m2=%#x in=%#x: orig=%#x != opt=%#x", uint32(m1), uint32(m2), in, s1.Regs[asm.R0], s2.Regs[asm.R0])
+				}
+			}
+		}
+	}
+
+	// Must reject pointer operands.
+	ptrAttrs := make([]isa.InsnAttr, 2)
+	for i := range ptrAttrs {
+		ptrAttrs[i].Regs[asm.R0] = isa.RegAttr{Initialized: true, Class: isa.VerifierMapValuePointer}
+	}
+	if _, applied := ApplySuperopt(asm.Instructions{asm.And.Imm32(asm.R0, 0xff), asm.And.Imm32(asm.R0, 0xf)}, ptrAttrs, nil); applied != 0 {
+		t.Fatalf("and32-and32-imm matched pointer register")
+	}
+	if _, applied := ApplySuperopt(asm.Instructions{asm.Mov.Reg32(asm.R0, asm.R0), asm.And.Imm32(asm.R0, 0xff)}, ptrAttrs, nil); applied != 0 {
+		t.Fatalf("abs-mov32-and32-imm matched pointer register")
+	}
+}
