@@ -1187,12 +1187,12 @@ func TestRefineBytecodeVerifiedRollbackAndDiagnostics(t *testing.T) {
 	opts := isa.VerifyOptions{}
 
 	// 1. Diagnostics ON vs OFF must yield byte-identical instructions.
-	noDiagCode, _, noDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, true, superoptOrderDefault, nil)
+	noDiagCode, _, noDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, superoptOrderDefault, nil)
 	if err != nil {
 		t.Fatalf("refine without diag: %v", err)
 	}
 	var diag RefineDiagnostics
-	withDiagCode, _, withDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, true, superoptOrderDefault, &diag)
+	withDiagCode, _, withDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, superoptOrderDefault, &diag)
 	if err != nil {
 		t.Fatalf("refine with diag: %v", err)
 	}
@@ -1212,7 +1212,7 @@ func TestRefineBytecodeVerifiedRollbackAndDiagnostics(t *testing.T) {
 		return round >= 1 && (phase == "superopt" || phase == "fallback" || phase == "contiguous" || phase == "epso")
 	}
 	var rbDiag RefineDiagnostics
-	rbCode, rbAttrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, true, superoptOrderDefault, &rbDiag)
+	rbCode, rbAttrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, superoptOrderDefault, &rbDiag)
 	if err != nil {
 		t.Fatalf("refine with injected round-1 failure: %v", err)
 	}
@@ -1233,5 +1233,96 @@ func TestRefineBytecodeVerifiedRollbackAndDiagnostics(t *testing.T) {
 	}
 	if st.Regs[asm.R0] != 13 {
 		t.Fatalf("rolled-back R0 = %d, want 13", st.Regs[asm.R0])
+	}
+}
+
+func TestMapLookupCacheStabilityContract(t *testing.T) {
+	// Two consecutive lookups on the same map & key in a single basic block.
+	mkProg := func(mapName string) asm.Instructions {
+		return asm.Instructions{
+			asm.StoreImm(asm.R10, -4, 0, asm.Word),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.Mov.Reg(asm.R6, asm.R0),
+			asm.LoadMapPtr(asm.R1, 0).WithReference(mapName),
+			asm.Mov.Reg(asm.R2, asm.R10),
+			asm.Add.Imm(asm.R2, -4),
+			asm.FnMapLookupElem.Call(),
+			asm.Mov.Imm(asm.R0, 0),
+			asm.Return(),
+		}
+	}
+	countLookups := func(insns asm.Instructions) int {
+		n := 0
+		for _, inst := range insns {
+			if inst.IsBuiltinCall() && asm.BuiltinFunc(inst.Constant) == asm.FnMapLookupElem {
+				n++
+			}
+		}
+		return n
+	}
+
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	opts := isa.VerifyOptions{}
+
+	// 1. Dynamic/unknown map (e.g. Hash where external actor may delete/replace entry):
+	//    both lookups MUST be preserved.
+	hashProg := mkProg("dynamic_hash")
+	hashAttrs, err := isa.AnalyzeAndVerifyWithOptions(hashProg, 8, initRegs, opts)
+	if err != nil {
+		t.Fatalf("analyze hashProg: %v", err)
+	}
+	hashOut, _ := refineBytecodePass(hashProg, hashAttrs, nil, nil, true)
+	if got := countLookups(hashOut); got != 2 {
+		t.Fatalf("dynamic map lookup count = %d, want 2 (must not cache unstable map)", got)
+	}
+
+	// 2. Fixed-slot Array map: second lookup may safely reuse R6.
+	arrProg := mkProg("fixed_array")
+	arrAttrs, err := isa.AnalyzeAndVerifyWithOptions(arrProg, 8, initRegs, opts)
+	if err != nil {
+		t.Fatalf("analyze arrProg: %v", err)
+	}
+	arrOut, changed := refineBytecodePass(arrProg, arrAttrs, nil, map[string]bool{"fixed_array": true}, true)
+	if !changed || countLookups(arrOut) != 1 {
+		t.Fatalf("fixed array lookup count = %d (changed=%v), want 1", countLookups(arrOut), changed)
+	}
+}
+
+func TestMacroOpAtomicRMWConcurrencyAudit(t *testing.T) {
+	// Verify ruleMacroOpAtomicRMW rejects unaligned offsets, live temporaries,
+	// and non-map-value pointers.
+	mkAttrs := func(baseClass isa.VerifierPointerClass, baseOff int32, liveOut uint16) []isa.InsnAttr {
+		var r [11]isa.RegAttr
+		r[asm.R10] = isa.PointerRegAttr(isa.VerifierStackPointer, 0, true, 8)
+		for reg := asm.R0; reg <= asm.R9; reg++ {
+			r[reg] = isa.ScalarRegAttr()
+		}
+		r[asm.R1] = isa.PointerRegAttr(baseClass, baseOff, true, 8)
+		attrs := make([]isa.InsnAttr, 3)
+		for i := range attrs {
+			attrs[i].Regs = r
+			attrs[i].LiveOutRegs = liveOut
+		}
+		return attrs
+	}
+	seq := asm.Instructions{
+		asm.LoadMem(asm.R2, asm.R1, 0, asm.DWord),
+		asm.Add.Reg(asm.R2, asm.R3),
+		asm.StoreMem(asm.R1, 0, asm.R2, asm.DWord),
+	}
+	// Must reject stack pointer (not a map value).
+	if _, applied := ApplySuperopt(seq, mkAttrs(isa.VerifierStackPointer, -16, isa.RegMaskBit(asm.R0)), nil); applied != 0 {
+		t.Fatalf("macro-op-atomic-rmw wrongly matched stack pointer")
+	}
+	// Must reject when loaded temp R2 is still live out.
+	if _, applied := ApplySuperopt(seq, mkAttrs(isa.VerifierMapValuePointer, 0, isa.RegMaskBit(asm.R2)), nil); applied != 0 {
+		t.Fatalf("macro-op-atomic-rmw wrongly matched when R2 is live-out")
+	}
+	// Must reject unaligned offset.
+	if _, applied := ApplySuperopt(seq, mkAttrs(isa.VerifierMapValuePointer, 4, isa.RegMaskBit(asm.R0)), nil); applied != 0 {
+		t.Fatalf("macro-op-atomic-rmw wrongly matched unaligned offset")
 	}
 }

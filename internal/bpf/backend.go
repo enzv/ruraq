@@ -3902,7 +3902,8 @@ func (b *backend) lower() (asm.Instructions, error) {
 		if b.collectMetrics {
 			diag = &b.metrics.refine
 		}
-		if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptionsDiag(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, b.entry, activeSuperoptOrder, diag); err == nil {
+		stableLookupMaps := b.fixedSlotLookupMaps()
+		if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptionsDiag(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, stableLookupMaps, b.entry, activeSuperoptOrder, diag); err == nil {
 			b.code = optimized
 			b.attrs = optAttrs
 			b.metrics.superoptRulesApplied += rulesApplied
@@ -3982,14 +3983,30 @@ func insnsEqualExact(a, b asm.Instructions) bool {
 	return true
 }
 
+func (b *backend) fixedSlotLookupMaps() map[string]bool {
+	var stable map[string]bool
+	for name, res := range b.mapResources {
+		if res.DataSection || res.Kind == ebpf.Array || res.Kind == ebpf.PerCPUArray {
+			if stable == nil {
+				stable = make(map[string]bool)
+			}
+			stable[name] = true
+			if res.Name != "" {
+				stable[res.Name] = true
+			}
+		}
+	}
+	return stable
+}
+
 func refineBytecodeWithOptions(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, entry bool) (asm.Instructions, []insnAttr, int, error) {
-	return refineBytecodeWithOptionsDiag(code, frameUsed, initRegs, opts, coreSymbols, entry, activeSuperoptOrder, nil)
+	return refineBytecodeWithOptionsDiag(code, frameUsed, initRegs, opts, coreSymbols, nil, entry, activeSuperoptOrder, nil)
 }
 
 // refineBytecodeWithOptionsDiag runs the deterministic bytecode refinement loop
 // (up to 4 iterations) gated by per-instruction verifier attributes, keeping
 // (cur, attrs) strictly coherent and rolling back any unverified candidate.
-func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, entry bool, order superoptOrder, diag *RefineDiagnostics) (asm.Instructions, []insnAttr, int, error) {
+func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, stableLookupMaps map[string]bool, entry bool, order superoptOrder, diag *RefineDiagnostics) (asm.Instructions, []insnAttr, int, error) {
 	if len(code) == 0 {
 		if diag != nil {
 			diag.ExitReason = RefineExitStable
@@ -4138,7 +4155,7 @@ func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initR
 			diag.Rounds = iter + 1
 		}
 		changed := false
-		if next, passChanged := refineBytecodePass(cur, attrs, coreSymbols, entry); passChanged {
+		if next, passChanged := refineBytecodePass(cur, attrs, coreSymbols, stableLookupMaps, entry); passChanged {
 			if nextAttrs, ok := tryCommit(iter, "refinePass", next); ok {
 				cur, attrs = next, nextAttrs
 				changed = true
@@ -4312,7 +4329,7 @@ func usedCalleeSavedMask(insns asm.Instructions) uint16 {
 	return used
 }
 
-func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols map[string]bool, entry bool) (asm.Instructions, bool) {
+func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols map[string]bool, stableLookupMaps map[string]bool, entry bool) (asm.Instructions, bool) {
 	n := len(insns)
 	if n == 0 {
 		return insns, false
@@ -4548,11 +4565,13 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			}
 		}
 
-		// L4.6: intra-block redundant bpf_map_lookup_elem elimination.
+		// L4.6: intra-block redundant bpf_map_lookup_elem elimination only for
+		// fixed-slot maps (Array / PerCPUArray / DataSection) whose entry address
+		// cannot be concurrently deleted or reallocated by external actors.
 		if eff.IsCall && inst.IsBuiltinCall() && asm.BuiltinFunc(inst.Constant) == asm.FnMapLookupElem && !pinned(i) {
 			mapRef := regMapRef[asm.R1]
 			keyAttr := attrs[i].Regs[asm.R2]
-			if mapRef != "" && keyAttr.Class == VerifierStackPointer && keyAttr.OffsetKnown {
+			if mapRef != "" && stableLookupMaps[mapRef] && keyAttr.Class == VerifierStackPointer && keyAttr.OffsetKnown {
 				keyOff := int16(keyAttr.Offset)
 				if cachedReg, ok := mapCache.lookup(mapRef, keyOff); ok {
 					rep := asm.Mov.Reg(asm.R0, cachedReg)
