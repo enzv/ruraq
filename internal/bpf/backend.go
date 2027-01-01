@@ -944,6 +944,43 @@ type backend struct {
 	blockItersDestroyed     bool
 }
 
+type RefineExitReason uint8
+
+const (
+	RefineExitNone RefineExitReason = iota
+	RefineExitStable
+	RefineExitBudgetExhausted
+	RefineExitExcluded
+	RefineExitInitialAnalysisFailed
+	RefineExitCycleDetected
+)
+
+type superoptOrder uint8
+
+const (
+	superoptOrderDefault superoptOrder = iota
+	superoptOrderContiguousOnly
+	superoptOrderContiguousThenEPSO
+	superoptOrderEPSOThenContiguous
+)
+
+// activeSuperoptOrder controls pass ordering inside refineBytecodeWithOptions
+// for controlled A/B/C/D benchmarking and ablation.
+var activeSuperoptOrder = superoptOrderDefault
+
+type RefineDiagnostics struct {
+	InputSlots         int
+	OutputSlots        int
+	Rounds             int
+	AnalyzeCalls       int
+	PassChanges        int
+	SuperoptCommitted  int
+	SuperoptRolledBack int
+	FallbackCommitted  int
+	FallbackRolledBack int
+	ExitReason         RefineExitReason
+}
+
 type backendMetrics struct {
 	instructionCount          int
 	instructionSlots          int
@@ -957,6 +994,7 @@ type backendMetrics struct {
 	scalarSpillValues         int
 	scalarSpillSlots          int
 	superoptRulesApplied      int
+	refine                    RefineDiagnostics
 }
 
 type phiEdgeCopy struct {
@@ -3860,13 +3898,22 @@ func (b *backend) lower() (asm.Instructions, error) {
 	verifyOpts := b.verifyOptions()
 	if b.sessionProbe == nil {
 		b.code = pruneUnreachableInstructions(b.code, coreSymbols)
-		if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptions(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, b.entry); err == nil {
+		var diag *RefineDiagnostics
+		if b.collectMetrics {
+			diag = &b.metrics.refine
+		}
+		if optimized, optAttrs, rulesApplied, err := refineBytecodeWithOptionsDiag(b.code, int16(b.frame.used), initRegs, verifyOpts, coreSymbols, b.entry, activeSuperoptOrder, diag); err == nil {
 			b.code = optimized
 			b.attrs = optAttrs
 			b.metrics.superoptRulesApplied += rulesApplied
 		} else if testing.Testing() {
 			return nil, err
 		}
+	} else if b.collectMetrics {
+		b.metrics.refine.ExitReason = RefineExitExcluded
+		slots := insnSlotCount(b.code)
+		b.metrics.refine.InputSlots = slots
+		b.metrics.refine.OutputSlots = slots
 	}
 	if b.target != nil && b.target.HasMEMSX {
 		b.code = fuseMemSX(b.code, coreSymbols)
@@ -3917,56 +3964,214 @@ func (e *emitter) recomputeCodeMetrics() {
 // in production builds.
 var onRefinedBytecode func(asm.Instructions)
 
-// refineBytecodeWithOptions runs the deterministic bytecode refinement loop
-// (up to 4 iterations) gated by per-instruction verifier attributes.
+// testInjectRefineFailure is an optional test-only hook invoked after a
+// candidate transformation to test verified rollback paths. Always nil in prod.
+var testInjectRefineFailure func(round int, phase string, cand asm.Instructions) bool
+
+func insnsEqualExact(a, b asm.Instructions) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].OpCode != b[i].OpCode || a[i].Dst != b[i].Dst || a[i].Src != b[i].Src ||
+			a[i].Offset != b[i].Offset || a[i].Constant != b[i].Constant ||
+			a[i].Symbol() != b[i].Symbol() || a[i].Reference() != b[i].Reference() {
+			return false
+		}
+	}
+	return true
+}
+
 func refineBytecodeWithOptions(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, entry bool) (asm.Instructions, []insnAttr, int, error) {
+	return refineBytecodeWithOptionsDiag(code, frameUsed, initRegs, opts, coreSymbols, entry, activeSuperoptOrder, nil)
+}
+
+// refineBytecodeWithOptionsDiag runs the deterministic bytecode refinement loop
+// (up to 4 iterations) gated by per-instruction verifier attributes, keeping
+// (cur, attrs) strictly coherent and rolling back any unverified candidate.
+func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, entry bool, order superoptOrder, diag *RefineDiagnostics) (asm.Instructions, []insnAttr, int, error) {
 	if len(code) == 0 {
+		if diag != nil {
+			diag.ExitReason = RefineExitStable
+		}
 		return code, nil, 0, nil
 	}
+	if diag != nil {
+		diag.InputSlots = insnSlotCount(code)
+	}
+	analyze := func(insns asm.Instructions) ([]insnAttr, error) {
+		if diag != nil {
+			diag.AnalyzeCalls++
+		}
+		return isa.AnalyzeAndVerifyWithOptions(insns, frameUsed, initRegs, opts)
+	}
+
 	cur := code
-	var attrs []insnAttr
-	var err error
+	attrs, err := analyze(cur)
+	if err != nil {
+		if diag != nil {
+			diag.OutputSlots = diag.InputSlots
+			diag.ExitReason = RefineExitInitialAnalysisFailed
+		}
+		return nil, nil, 0, err
+	}
+
 	totalRules := 0
-	for iter := 0; iter < 4; iter++ {
-		attrs, err = isa.AnalyzeAndVerifyWithOptions(cur, frameUsed, initRegs, opts)
-		if err != nil {
-			return nil, nil, totalRules, err
+	var history []asm.Instructions
+	history = append(history, cur)
+	cost := defaultCostModel()
+
+	tryCommit := func(round int, phase string, cand asm.Instructions) ([]insnAttr, bool) {
+		if testInjectRefineFailure != nil && testInjectRefineFailure(round, phase, cand) {
+			return nil, false
 		}
-		next, changed := refineBytecodePass(cur, attrs, coreSymbols, entry)
-		if changed {
-			cur = next
-			attrs, err = isa.AnalyzeAndVerifyWithOptions(cur, frameUsed, initRegs, opts)
-			if err != nil {
-				return nil, nil, totalRules, err
+		nextAttrs, vErr := analyze(cand)
+		if vErr != nil {
+			return nil, false
+		}
+		return nextAttrs, true
+	}
+
+	runSuperoptStep := func(round int) bool {
+		stepChanged := false
+		switch order {
+		case superoptOrderContiguousOnly:
+			sup, applied := applySuperoptContiguous(cur, attrs, coreSymbols, cost)
+			if applied > 0 {
+				if nextAttrs, ok := tryCommit(round, "contiguous", sup); ok {
+					cur, attrs = sup, nextAttrs
+					totalRules += applied
+					stepChanged = true
+					if diag != nil {
+						diag.SuperoptCommitted += applied
+					}
+				} else if diag != nil {
+					diag.SuperoptRolledBack += applied
+				}
 			}
-		}
-		sup, applied := ApplySuperopt(cur, attrs, coreSymbols)
-		if applied > 0 {
-			if _, verifyErr := isa.AnalyzeAndVerifyWithOptions(sup, frameUsed, initRegs, opts); verifyErr == nil {
-				cur = sup
-				totalRules += applied
-				changed = true
-			} else {
-				// Verified rollback: fall back to contiguous-window rules if
-				// block-slice recomposition violates any verifier invariant.
-				fallback, fbApplied := applySuperoptContiguous(cur, attrs, coreSymbols, defaultCostModel())
-				if fbApplied > 0 {
-					cur = fallback
-					totalRules += fbApplied
-					changed = true
+		case superoptOrderContiguousThenEPSO:
+			if sup, applied := applySuperoptContiguous(cur, attrs, coreSymbols, cost); applied > 0 {
+				if nextAttrs, ok := tryCommit(round, "contiguous", sup); ok {
+					cur, attrs = sup, nextAttrs
+					totalRules += applied
+					stepChanged = true
+					if diag != nil {
+						diag.SuperoptCommitted += applied
+					}
+				} else if diag != nil {
+					diag.SuperoptRolledBack += applied
+				}
+			}
+			if sup, applied := applySuperoptBlocks(cur, attrs, coreSymbols, cost); applied > 0 {
+				if nextAttrs, ok := tryCommit(round, "epso", sup); ok {
+					cur, attrs = sup, nextAttrs
+					totalRules += applied
+					stepChanged = true
+					if diag != nil {
+						diag.SuperoptCommitted += applied
+					}
+				} else if diag != nil {
+					diag.SuperoptRolledBack += applied
+				}
+			}
+		case superoptOrderEPSOThenContiguous:
+			if sup, applied := applySuperoptBlocks(cur, attrs, coreSymbols, cost); applied > 0 {
+				if nextAttrs, ok := tryCommit(round, "epso", sup); ok {
+					cur, attrs = sup, nextAttrs
+					totalRules += applied
+					stepChanged = true
+					if diag != nil {
+						diag.SuperoptCommitted += applied
+					}
+				} else if diag != nil {
+					diag.SuperoptRolledBack += applied
+				}
+			}
+			if sup, applied := applySuperoptContiguous(cur, attrs, coreSymbols, cost); applied > 0 {
+				if nextAttrs, ok := tryCommit(round, "contiguous", sup); ok {
+					cur, attrs = sup, nextAttrs
+					totalRules += applied
+					stepChanged = true
+					if diag != nil {
+						diag.SuperoptCommitted += applied
+					}
+				} else if diag != nil {
+					diag.SuperoptRolledBack += applied
+				}
+			}
+		default:
+			sup, applied := ApplySuperopt(cur, attrs, coreSymbols)
+			if applied > 0 {
+				if nextAttrs, ok := tryCommit(round, "superopt", sup); ok {
+					cur, attrs = sup, nextAttrs
+					totalRules += applied
+					stepChanged = true
+					if diag != nil {
+						diag.SuperoptCommitted += applied
+					}
+				} else {
+					if diag != nil {
+						diag.SuperoptRolledBack += applied
+					}
+					fallback, fbApplied := applySuperoptContiguous(cur, attrs, coreSymbols, cost)
+					if fbApplied > 0 {
+						if fbAttrs, ok := tryCommit(round, "fallback", fallback); ok {
+							cur, attrs = fallback, fbAttrs
+							totalRules += fbApplied
+							stepChanged = true
+							if diag != nil {
+								diag.FallbackCommitted += fbApplied
+							}
+						} else if diag != nil {
+							diag.FallbackRolledBack += fbApplied
+						}
+					}
 				}
 			}
 		}
-		if !changed {
-			if onRefinedBytecode != nil {
-				onRefinedBytecode(cur)
-			}
-			return cur, attrs, totalRules, nil
-		}
+		return stepChanged
 	}
-	attrs, err = isa.AnalyzeAndVerifyWithOptions(cur, frameUsed, initRegs, opts)
-	if err != nil {
-		return nil, nil, totalRules, err
+
+	exitReason := RefineExitBudgetExhausted
+	for iter := 0; iter < 4; iter++ {
+		if diag != nil {
+			diag.Rounds = iter + 1
+		}
+		changed := false
+		if next, passChanged := refineBytecodePass(cur, attrs, coreSymbols, entry); passChanged {
+			if nextAttrs, ok := tryCommit(iter, "refinePass", next); ok {
+				cur, attrs = next, nextAttrs
+				changed = true
+				if diag != nil {
+					diag.PassChanges++
+				}
+			} else if diag != nil {
+				diag.SuperoptRolledBack++
+			}
+		}
+		if runSuperoptStep(iter) {
+			changed = true
+		}
+		if !changed {
+			exitReason = RefineExitStable
+			break
+		}
+		cycled := false
+		for _, prev := range history {
+			if insnsEqualExact(cur, prev) {
+				cycled = true
+				break
+			}
+		}
+		if cycled {
+			exitReason = RefineExitCycleDetected
+			break
+		}
+		history = append(history, cur)
+	}
+	if diag != nil {
+		diag.OutputSlots = insnSlotCount(cur)
+		diag.ExitReason = exitReason
 	}
 	if onRefinedBytecode != nil {
 		onRefinedBytecode(cur)
@@ -11543,6 +11748,7 @@ type BackendMetrics struct {
 	ScalarSpillValues         int
 	ScalarSpillSlots          int
 	SuperoptRulesApplied      int
+	Refine                    RefineDiagnostics
 }
 
 // NewBackend creates a BPF lowering backend for one function.
@@ -11630,6 +11836,7 @@ func (b *backend) FinishMetrics(symbol string, insns asm.Instructions) BackendMe
 		ScalarSpillValues:         b.metrics.scalarSpillValues,
 		ScalarSpillSlots:          b.metrics.scalarSpillSlots,
 		SuperoptRulesApplied:      b.metrics.superoptRulesApplied,
+		Refine:                    b.metrics.refine,
 	}
 }
 

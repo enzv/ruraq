@@ -1174,3 +1174,64 @@ func TestRelaxLongJumpsAndFuseMemSX(t *testing.T) {
 		t.Fatalf("isa.Interpret(relaxed) R0 = %d, want 42", st.Regs[asm.R0])
 	}
 }
+
+func TestRefineBytecodeVerifiedRollbackAndDiagnostics(t *testing.T) {
+	// Round 0: add-add-imm folds (1+2 -> 3), then mov-add-imm-fold in round 1 (10+3 -> 13).
+	prog := asm.Instructions{
+		asm.Mov.Imm(asm.R0, 10),
+		asm.Add.Imm(asm.R0, 1),
+		asm.Add.Imm(asm.R0, 2),
+		asm.Return(),
+	}
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	opts := isa.VerifyOptions{}
+
+	// 1. Diagnostics ON vs OFF must yield byte-identical instructions.
+	noDiagCode, _, noDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, true, superoptOrderDefault, nil)
+	if err != nil {
+		t.Fatalf("refine without diag: %v", err)
+	}
+	var diag RefineDiagnostics
+	withDiagCode, _, withDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, true, superoptOrderDefault, &diag)
+	if err != nil {
+		t.Fatalf("refine with diag: %v", err)
+	}
+	if !insnsEqualExact(noDiagCode, withDiagCode) || noDiagRules != withDiagRules {
+		t.Fatalf("diagnostics altered codegen: rules %d vs %d", noDiagRules, withDiagRules)
+	}
+	if diag.ExitReason != RefineExitStable || diag.InputSlots != 4 || diag.OutputSlots != insnSlotCount(withDiagCode) {
+		t.Fatalf("unexpected diagnostics: %+v", diag)
+	}
+	if diag.SuperoptCommitted == 0 {
+		t.Fatalf("expected committed superopt rules, got %+v", diag)
+	}
+
+	// 2. Forced failure in round 1 must preserve round 0 improvements and record rollback.
+	defer func() { testInjectRefineFailure = nil }()
+	testInjectRefineFailure = func(round int, phase string, _ asm.Instructions) bool {
+		return round >= 1 && (phase == "superopt" || phase == "fallback" || phase == "contiguous" || phase == "epso")
+	}
+	var rbDiag RefineDiagnostics
+	rbCode, rbAttrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, true, superoptOrderDefault, &rbDiag)
+	if err != nil {
+		t.Fatalf("refine with injected round-1 failure: %v", err)
+	}
+	if len(rbAttrs) != len(rbCode) {
+		t.Fatalf("attrs len %d != code len %d after rollback", len(rbAttrs), len(rbCode))
+	}
+	if rbDiag.SuperoptCommitted == 0 || rbDiag.SuperoptRolledBack == 0 {
+		t.Fatalf("expected round-0 commit and round-1 rollback, got %+v", rbDiag)
+	}
+	if rbDiag.FallbackRolledBack == 0 {
+		t.Fatalf("expected round-1 fallback rejection to be recorded, got %+v", rbDiag)
+	}
+	// Semantics must still return 13.
+	var st isa.VMState
+	st.Regs[asm.R10] = isa.MaxStackBytes
+	if err := isa.Interpret(rbCode, &st, 32); err != nil {
+		t.Fatalf("interpret rolled-back code: %v", err)
+	}
+	if st.Regs[asm.R0] != 13 {
+		t.Fatalf("rolled-back R0 = %d, want 13", st.Regs[asm.R0])
+	}
+}
