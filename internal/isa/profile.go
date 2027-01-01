@@ -443,10 +443,11 @@ type vmRegion struct {
 }
 
 type vmFrame struct {
-	returnPC  int
-	minWrite  int
-	savedRegs [4]uint64
-	savedSP   uint64
+	returnPC      int
+	minWrite      int
+	savedRegs     [4]uint64
+	savedStackPtr [4]bool
+	savedSP       uint64
 }
 
 type vm struct {
@@ -456,6 +457,7 @@ type vm struct {
 	minWrite   int
 	maxStack   int
 	stack      []byte
+	isStackPtr [11]bool
 	nextAddr   uint64
 	stackInit  [MaxExtendedStackBytes / 64]uint64
 	frames     []vmFrame
@@ -2309,6 +2311,7 @@ func (e *vm) exec(ins asm.Instructions, lim int) error {
 }
 
 func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl map[string]int, rawPos []int, rawIdx map[int]int, lim int) error {
+	e.isStackPtr[asm.R10] = true
 	var mayGotoCount map[int]int
 	for pc, r := startPC, &e.state.Regs; pc >= 0 && pc < len(ins); {
 		if e.state.Steps++; e.state.Steps > lim {
@@ -2333,8 +2336,33 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 				return errVMFault
 			}
 			r[in.Dst] = v
+			// Track R10-derived stack pointers so uninitialized caller out-parameter
+			// buffers passed to subprograms reserve caller frame depth, matching
+			// Linux's static subprog->stack_depth reservation.
+			if cls == asm.ALU64Class {
+				switch op.ALUOp() {
+				case asm.Mov:
+					e.isStackPtr[in.Dst] = op.Source() == asm.RegSource && e.isStackPtr[in.Src]
+				case asm.Add, asm.Sub:
+					dstIsPtr := e.isStackPtr[in.Dst]
+					srcIsPtr := op.Source() == asm.RegSource && e.isStackPtr[in.Src]
+					if op.ALUOp() == asm.Sub && dstIsPtr && srcIsPtr {
+						e.isStackPtr[in.Dst] = false
+					} else {
+						e.isStackPtr[in.Dst] = dstIsPtr || (op.ALUOp() == asm.Add && srcIsPtr)
+					}
+					if e.isStackPtr[in.Dst] && v < r[asm.R10] && int(v) < e.minWrite {
+						e.minWrite = int(v)
+					}
+				default:
+					e.isStackPtr[in.Dst] = false
+				}
+			} else {
+				e.isStackPtr[in.Dst] = false
+			}
 			pc++
 		case asm.LdClass:
+			e.isStackPtr[in.Dst] = false
 			v := uint64(in.Constant)
 			if e.strict && in.Src == asm.PseudoFunc {
 				t, ok := lbl[in.Reference()]
@@ -2392,6 +2420,7 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 					}
 				}
 				r[in.Dst] = val
+				e.isStackPtr[in.Dst] = false
 			case !atom:
 				val := r[in.Src]
 				if cls == asm.StClass {
@@ -2441,6 +2470,14 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 				r[asm.R8] = f.savedRegs[2]
 				r[asm.R9] = f.savedRegs[3]
 				r[asm.R10] = f.savedSP
+				for reg := asm.R0; reg <= asm.R5; reg++ {
+					e.isStackPtr[reg] = false
+				}
+				e.isStackPtr[asm.R6] = f.savedStackPtr[0]
+				e.isStackPtr[asm.R7] = f.savedStackPtr[1]
+				e.isStackPtr[asm.R8] = f.savedStackPtr[2]
+				e.isStackPtr[asm.R9] = f.savedStackPtr[3]
+				e.isStackPtr[asm.R10] = true
 				e.minWrite = f.minWrite
 				pc = f.returnPC
 			case asm.Call:
@@ -2457,11 +2494,15 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 					}
 					top := e.minWrite &^ 7
 					e.frames = append(e.frames, vmFrame{
-						returnPC:  pc + 1,
-						minWrite:  e.minWrite,
-						savedRegs: [4]uint64{r[asm.R6], r[asm.R7], r[asm.R8], r[asm.R9]},
-						savedSP:   r[asm.R10],
+						returnPC:      pc + 1,
+						minWrite:      e.minWrite,
+						savedRegs:     [4]uint64{r[asm.R6], r[asm.R7], r[asm.R8], r[asm.R9]},
+						savedStackPtr: [4]bool{e.isStackPtr[asm.R6], e.isStackPtr[asm.R7], e.isStackPtr[asm.R8], e.isStackPtr[asm.R9]},
+						savedSP:       r[asm.R10],
 					})
+					for reg := asm.R6; reg <= asm.R9; reg++ {
+						e.isStackPtr[reg] = false
+					}
 					e.minWrite = top
 					r[asm.R10] = uint64(top)
 					pc = t
@@ -2524,6 +2565,9 @@ func (e *vm) execRange(ins asm.Instructions, startPC, stopFrameDepth int, lbl ma
 				} else if ret, err := e.callExt(in); err != nil {
 					return err
 				} else {
+					for reg := asm.R0; reg <= asm.R5; reg++ {
+						e.isStackPtr[reg] = false
+					}
 					r[asm.R0] = ret
 					pc++
 				}

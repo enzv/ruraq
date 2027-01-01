@@ -883,3 +883,95 @@ func TestImplicitArgsAndCallXGotoXTarget(t *testing.T) {
 		t.Fatalf("Validate(GotoX) = %v, want nil", err)
 	}
 }
+
+func TestStrictVMNestedSubprogramCallsPreserveR6ToR9(t *testing.T) {
+	prog := asm.Instructions{
+		asm.Mov.Imm(asm.R6, 0x101),
+		asm.Mov.Imm(asm.R7, 0x202),
+		asm.Mov.Imm(asm.R8, 0x303),
+		asm.Mov.Imm(asm.R9, 0x404),
+		asm.Mov.Imm(asm.R1, 10),
+		asm.Call.Label("middle"),
+		asm.Add.Reg(asm.R6, asm.R0),
+		asm.Mov.Imm(asm.R1, 20),
+		asm.Call.Label("middle"),
+		asm.Add.Reg(asm.R0, asm.R6),
+		asm.Add.Reg(asm.R0, asm.R7),
+		asm.Add.Reg(asm.R0, asm.R8),
+		asm.Add.Reg(asm.R0, asm.R9),
+		asm.Return(),
+
+		// middle(r1): overwrites R6..R9, calls leaf(r1), returns r6 + leaf(r1)
+		asm.Mov.Reg(asm.R6, asm.R1).WithSymbol("middle"),
+		asm.Mov.Imm(asm.R7, 0x777),
+		asm.Mov.Imm(asm.R8, 0x888),
+		asm.Mov.Imm(asm.R9, 0x999),
+		asm.Call.Label("leaf"),
+		asm.Add.Reg(asm.R0, asm.R6),
+		asm.Return(),
+
+		// leaf(r1): overwrites R6..R9 and returns r1 + 5
+		asm.Mov.Imm(asm.R6, -1).WithSymbol("leaf"),
+		asm.Mov.Imm(asm.R7, -2),
+		asm.Mov.Imm(asm.R8, -3),
+		asm.Mov.Imm(asm.R9, -4),
+		asm.Mov.Reg(asm.R0, asm.R1),
+		asm.Add.Imm(asm.R0, 5),
+		asm.Return(),
+	}
+	st := &VMState{Regs: [11]uint64{asm.R10: MaxStackBytes}}
+	e := &vm{
+		state:    st,
+		ctx:      &VMContext{},
+		strict:   true,
+		minWrite: MaxStackBytes,
+		maxStack: MaxStackBytes,
+		stack:    make([]byte, MaxStackBytes),
+		mapAddrs: map[string][2]uint64{},
+	}
+	if err := e.exec(prog, 128); err != nil {
+		t.Fatalf("strict VM nested call failed: %v", err)
+	}
+	want := uint64(0x101 + 25 + 45 + 0x202 + 0x303 + 0x404)
+	if st.Regs[asm.R0] != want {
+		t.Fatalf("nested call R0 = %#x, want %#x", st.Regs[asm.R0], want)
+	}
+}
+
+func TestStrictVMOutParamStackBufferSurvivesSubprogramCall(t *testing.T) {
+	// Caller passes an uninitialized out-parameter stack buffer (R1 = R10 - 16)
+	// to a subprogram that writes to it and also uses its own local stack slot.
+	// The callee's frame must start below R10 - 16 so Exit does not wipe the
+	// caller's out-parameter buffer.
+	prog := asm.Instructions{
+		asm.Mov.Reg(asm.R1, asm.R10),
+		asm.Add.Imm(asm.R1, -16),
+		asm.Call.Label("write_out"),
+		asm.LoadMem(asm.R0, asm.R10, -16, asm.DWord),
+		asm.LoadMem(asm.R2, asm.R10, -8, asm.DWord),
+		asm.Add.Reg(asm.R0, asm.R2),
+		asm.Return(),
+
+		asm.StoreImm(asm.R10, -8, 0x99, asm.DWord).WithSymbol("write_out"),
+		asm.StoreImm(asm.R1, 0, 0x1111, asm.DWord),
+		asm.StoreImm(asm.R1, 8, 0x2222, asm.DWord),
+		asm.Mov.Imm(asm.R0, 0),
+		asm.Return(),
+	}
+	st := &VMState{Regs: [11]uint64{asm.R10: MaxStackBytes}}
+	e := &vm{
+		state:    st,
+		ctx:      &VMContext{},
+		strict:   true,
+		minWrite: MaxStackBytes,
+		maxStack: MaxStackBytes,
+		stack:    make([]byte, MaxStackBytes),
+		mapAddrs: map[string][2]uint64{},
+	}
+	if err := e.exec(prog, 64); err != nil {
+		t.Fatalf("out-param subprogram VM failed: %v", err)
+	}
+	if st.Regs[asm.R0] != 0x3333 {
+		t.Fatalf("out-param result = %#x, want 0x3333", st.Regs[asm.R0])
+	}
+}

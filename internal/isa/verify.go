@@ -1386,6 +1386,9 @@ func stepVerifyInsn(pc int, inst asm.Instruction, regs *[11]Val, stack *packedSt
 					regs[asm.R0] = ValUnknownScalar()
 				}
 			} else {
+				// Ordinary subprogram calls and kfuncs may invalidate packet pointers
+				// (e.g. via bpf_xdp_adjust_head / bpf_skb_pull_data).
+				*pktBytes = 0
 				v := ValPtr(PtrUnknown, 0, 0, 0)
 				v.Align = 1
 				regs[asm.R0] = v
