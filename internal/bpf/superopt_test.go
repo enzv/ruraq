@@ -1187,12 +1187,12 @@ func TestRefineBytecodeVerifiedRollbackAndDiagnostics(t *testing.T) {
 	opts := isa.VerifyOptions{}
 
 	// 1. Diagnostics ON vs OFF must yield byte-identical instructions.
-	noDiagCode, _, noDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, superoptOrderDefault, nil)
+	noDiagCode, _, noDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, SuperoptOrderDefault, nil)
 	if err != nil {
 		t.Fatalf("refine without diag: %v", err)
 	}
 	var diag RefineDiagnostics
-	withDiagCode, _, withDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, superoptOrderDefault, &diag)
+	withDiagCode, _, withDiagRules, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, SuperoptOrderDefault, &diag)
 	if err != nil {
 		t.Fatalf("refine with diag: %v", err)
 	}
@@ -1212,7 +1212,7 @@ func TestRefineBytecodeVerifiedRollbackAndDiagnostics(t *testing.T) {
 		return round >= 1 && (phase == "superopt" || phase == "fallback" || phase == "contiguous" || phase == "epso")
 	}
 	var rbDiag RefineDiagnostics
-	rbCode, rbAttrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, superoptOrderDefault, &rbDiag)
+	rbCode, rbAttrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, nil, nil, true, SuperoptOrderDefault, &rbDiag)
 	if err != nil {
 		t.Fatalf("refine with injected round-1 failure: %v", err)
 	}
@@ -1571,5 +1571,113 @@ func TestSuperoptALU32MaskRulesEquivalenceAndSafety(t *testing.T) {
 	}
 	if _, applied := ApplySuperopt(asm.Instructions{asm.Mov.Reg32(asm.R0, asm.R0), asm.And.Imm32(asm.R0, 0xff)}, ptrAttrs, nil); applied != 0 {
 		t.Fatalf("abs-mov32-and32-imm matched pointer register")
+	}
+}
+
+func TestSuperoptOrderDistinguishesVariants(t *testing.T) {
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	initRegs[asm.R2] = isa.ScalarRegAttr()
+	initRegs[asm.R3] = isa.ScalarRegAttr()
+	opts := isa.VerifyOptions{}
+
+	// Program combining:
+	// 1. A large straight-line block with non-contiguous interleaved slices
+	//    (R2 += 1; R3 += 10; R2 += 2; R3 += 20) that only EPSO rewrites.
+	// 2. A short 2-instruction block (< 4 insns) with a contiguous rewrite
+	//    (R0 += 3; R0 += 4) skipped by EPSO's n>=4 threshold.
+	// 3. A CO-RE protected symbol that must remain intact.
+	prog := asm.Instructions{
+		// Large EPSO block (interleaved independent chains on R2 and R3,
+		// kept disjoint until after the branch so EPSO extracts two exclusive slices).
+		asm.Add.Imm(asm.R2, 1),
+		asm.Add.Imm(asm.R3, 10),
+		asm.Add.Imm(asm.R2, 2),
+		asm.Add.Imm(asm.R3, 20),
+		asm.JEq.Imm(asm.R2, 0, "short_blk"),
+		// CO-RE protected pair (must not be merged across core_keep).
+		asm.Mov.Reg(asm.R0, asm.R2),
+		asm.Add.Reg(asm.R0, asm.R3),
+		asm.Add.Imm(asm.R0, 5),
+		asm.Add.Imm(asm.R0, 6).WithSymbol("core_keep"),
+		asm.Return(),
+		// Short 2-insn contiguous block (< 4 insns).
+		asm.Add.Imm(asm.R3, 3).WithSymbol("short_blk"),
+		asm.Add.Imm(asm.R3, 4),
+		asm.Mov.Reg(asm.R0, asm.R3),
+		asm.Return(),
+	}
+	coreSymbols := map[string]bool{"core_keep": true}
+
+	orders := []struct {
+		name  string
+		order SuperoptOrder
+	}{
+		{"A_Default", SuperoptOrderDefault},
+		{"B_ContiguousOnly", SuperoptOrderContiguousOnly},
+		{"C_ContiguousThenEPSO", SuperoptOrderContiguousThenEPSO},
+		{"D_EPSOThenContiguous", SuperoptOrderEPSOThenContiguous},
+	}
+
+	results := make(map[string]RefineDiagnostics, len(orders))
+	for _, tc := range orders {
+		var diag RefineDiagnostics
+		out, attrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, coreSymbols, nil, true, tc.order, &diag)
+		if err != nil {
+			t.Fatalf("%s refine failed: %v", tc.name, err)
+		}
+		if len(attrs) != len(out) {
+			t.Fatalf("%s attrs len %d != code len %d", tc.name, len(attrs), len(out))
+		}
+		// Protected CO-RE symbol must still exist.
+		foundCore := false
+		for _, ins := range out {
+			if ins.Symbol() == "core_keep" {
+				foundCore = true
+			}
+		}
+		if !foundCore {
+			t.Fatalf("%s dropped CO-RE symbol core_keep", tc.name)
+		}
+		// Verify exact VM semantic equivalence on both branch paths.
+		for _, r2 := range []uint64{0, 5, ^uint64(2)} {
+			var sOrig, sOpt isa.VMState
+			sOrig.Regs[asm.R2], sOrig.Regs[asm.R3] = r2, 100
+			sOpt = sOrig
+			if err := isa.Interpret(prog, &sOrig, 64); err != nil {
+				t.Fatal(err)
+			}
+			if err := isa.Interpret(out, &sOpt, 64); err != nil {
+				t.Fatal(err)
+			}
+			if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] {
+				t.Fatalf("%s r2=%d: orig R0=%d != opt R0=%d", tc.name, r2, sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+			}
+		}
+		results[tc.name] = diag
+		t.Logf("%s: in=%d out=%d rounds=%d analyze=%d committed=%d exit=%d",
+			tc.name, diag.InputSlots, diag.OutputSlots, diag.Rounds, diag.AnalyzeCalls, diag.SuperoptCommitted, diag.ExitReason)
+	}
+
+	// B (ContiguousOnly) cannot fold the interleaved EPSO chains, so C and D must
+	// produce strictly fewer slots than B (and no worse than A).
+	if results["C_ContiguousThenEPSO"].OutputSlots >= results["B_ContiguousOnly"].OutputSlots {
+		t.Fatalf("expected C (%d) < B (%d) on interleaved EPSO block", results["C_ContiguousThenEPSO"].OutputSlots, results["B_ContiguousOnly"].OutputSlots)
+	}
+	if results["D_EPSOThenContiguous"].OutputSlots != results["C_ContiguousThenEPSO"].OutputSlots {
+		t.Fatalf("expected D (%d) == C (%d)", results["D_EPSOThenContiguous"].OutputSlots, results["C_ContiguousThenEPSO"].OutputSlots)
+	}
+	// Verify fallback on rejected EPSO step in C and D preserves semantics.
+	prevHook := testInjectRefineFailure
+	testInjectRefineFailure = func(round int, phase string, _ asm.Instructions) bool {
+		return round == 0 && phase == "epso"
+	}
+	defer func() { testInjectRefineFailure = prevHook }()
+	var fbDiag RefineDiagnostics
+	fbOut, fbAttrs, _, err := refineBytecodeWithOptionsDiag(prog, 0, initRegs, opts, coreSymbols, nil, true, SuperoptOrderEPSOThenContiguous, &fbDiag)
+	if err != nil {
+		t.Fatalf("fallback refine failed: %v", err)
+	}
+	if len(fbAttrs) != len(fbOut) || fbDiag.SuperoptRolledBack == 0 {
+		t.Fatalf("expected rolled-back epso step with coherent attrs: diag=%+v", fbDiag)
 	}
 }

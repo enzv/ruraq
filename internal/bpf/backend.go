@@ -955,18 +955,26 @@ const (
 	RefineExitCycleDetected
 )
 
-type superoptOrder uint8
+type SuperoptOrder uint8
 
 const (
-	superoptOrderDefault superoptOrder = iota
-	superoptOrderContiguousOnly
-	superoptOrderContiguousThenEPSO
-	superoptOrderEPSOThenContiguous
+	SuperoptOrderDefault SuperoptOrder = iota
+	SuperoptOrderContiguousOnly
+	SuperoptOrderContiguousThenEPSO
+	SuperoptOrderEPSOThenContiguous
 )
 
 // activeSuperoptOrder controls pass ordering inside refineBytecodeWithOptions
 // for controlled A/B/C/D benchmarking and ablation.
-var activeSuperoptOrder = superoptOrderDefault
+var activeSuperoptOrder = SuperoptOrderDefault
+
+// SetSuperoptOrderForTest overrides activeSuperoptOrder and returns a restore
+// closure for controlled ablation tests in internal packages.
+func SetSuperoptOrderForTest(order SuperoptOrder) func() {
+	prev := activeSuperoptOrder
+	activeSuperoptOrder = order
+	return func() { activeSuperoptOrder = prev }
+}
 
 type RefineDiagnostics struct {
 	InputSlots         int
@@ -4006,7 +4014,7 @@ func refineBytecodeWithOptions(code asm.Instructions, frameUsed int16, initRegs 
 // refineBytecodeWithOptionsDiag runs the deterministic bytecode refinement loop
 // (up to 4 iterations) gated by per-instruction verifier attributes, keeping
 // (cur, attrs) strictly coherent and rolling back any unverified candidate.
-func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, stableLookupMaps map[string]bool, entry bool, order superoptOrder, diag *RefineDiagnostics) (asm.Instructions, []insnAttr, int, error) {
+func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initRegs [11]bpfRegAttr, opts isa.VerifyOptions, coreSymbols map[string]bool, stableLookupMaps map[string]bool, entry bool, order SuperoptOrder, diag *RefineDiagnostics) (asm.Instructions, []insnAttr, int, error) {
 	if len(code) == 0 {
 		if diag != nil {
 			diag.ExitReason = RefineExitStable
@@ -4052,7 +4060,7 @@ func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initR
 	runSuperoptStep := func(round int) bool {
 		stepChanged := false
 		switch order {
-		case superoptOrderContiguousOnly:
+		case SuperoptOrderContiguousOnly:
 			sup, applied := applySuperoptContiguous(cur, attrs, coreSymbols, cost)
 			if applied > 0 {
 				if nextAttrs, ok := tryCommit(round, "contiguous", sup); ok {
@@ -4066,7 +4074,7 @@ func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initR
 					diag.SuperoptRolledBack += applied
 				}
 			}
-		case superoptOrderContiguousThenEPSO:
+		case SuperoptOrderContiguousThenEPSO:
 			if sup, applied := applySuperoptContiguous(cur, attrs, coreSymbols, cost); applied > 0 {
 				if nextAttrs, ok := tryCommit(round, "contiguous", sup); ok {
 					cur, attrs = sup, nextAttrs
@@ -4091,7 +4099,7 @@ func refineBytecodeWithOptionsDiag(code asm.Instructions, frameUsed int16, initR
 					diag.SuperoptRolledBack += applied
 				}
 			}
-		case superoptOrderEPSOThenContiguous:
+		case SuperoptOrderEPSOThenContiguous:
 			if sup, applied := applySuperoptBlocks(cur, attrs, coreSymbols, cost); applied > 0 {
 				if nextAttrs, ok := tryCommit(round, "epso", sup); ok {
 					cur, attrs = sup, nextAttrs
