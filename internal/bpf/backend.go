@@ -725,11 +725,106 @@ func largestAlignedChunk(remaining int, offsets ...int) (asm.Size, int) {
 	}
 }
 
+// FrameSlotClass classifies each physical BPF stack reservation by semantic origin.
+type FrameSlotClass uint8
+
+const (
+	FrameClassOther FrameSlotClass = iota
+	FrameClassSpill
+	FrameClassPhi
+	FrameClassCallSave
+	FrameClassCallArgs
+	FrameClassLocal
+	FrameClassAggregate
+	FrameClassDescriptor
+	FrameClassContext
+	FrameClassMapScratch
+	FrameClassTempScratch
+	FrameClassCleanup
+	FrameClassCount
+)
+
+func (c FrameSlotClass) String() string {
+	switch c {
+	case FrameClassSpill:
+		return "spill"
+	case FrameClassPhi:
+		return "phi"
+	case FrameClassCallSave:
+		return "call_save"
+	case FrameClassCallArgs:
+		return "call_args"
+	case FrameClassLocal:
+		return "local"
+	case FrameClassAggregate:
+		return "aggregate"
+	case FrameClassDescriptor:
+		return "descriptor"
+	case FrameClassContext:
+		return "context"
+	case FrameClassMapScratch:
+		return "map_scratch"
+	case FrameClassTempScratch:
+		return "temp_scratch"
+	case FrameClassCleanup:
+		return "cleanup"
+	default:
+		return "other"
+	}
+}
+
+// FrameReservation records one monotonic physical reservation on a BPF stack frame.
+type FrameReservation struct {
+	Class           FrameSlotClass
+	RequestedBytes  int
+	Alignment       int
+	HighWaterBefore int
+	HighWaterAfter  int
+	Growth          int
+	Padding         int
+}
+
+// FrameAccounting summarizes physical reservations and alignment padding for one frame.
+// It is value-comparable so BackendMetrics equality checks work directly.
+type FrameAccounting struct {
+	FinalBytes       int
+	TotalGrowth      int
+	PayloadBytes     int
+	PaddingBytes     int
+	ReservationCount int
+	InvalidEvents    int
+	ByClass          [FrameClassCount]int
+}
+
+// Reconcile checks the monotonic frame accounting identities with zero tolerance
+// for unexplained residual bytes.
+func (a FrameAccounting) Reconcile() error {
+	if a.InvalidEvents > 0 {
+		return FormatError("frame accounting saw %d invalid reservation events", a.InvalidEvents)
+	}
+	if a.TotalGrowth != a.FinalBytes {
+		return FormatError("frame accounting mismatch: sum(growth)=%d != final=%d", a.TotalGrowth, a.FinalBytes)
+	}
+	if a.PayloadBytes+a.PaddingBytes != a.FinalBytes {
+		return FormatError("frame accounting mismatch: payload(%d)+padding(%d) != final(%d)", a.PayloadBytes, a.PaddingBytes, a.FinalBytes)
+	}
+	var sumClass int
+	for _, v := range a.ByClass {
+		sumClass += v
+	}
+	if sumClass != a.PayloadBytes {
+		return FormatError("frame accounting mismatch: sum(by_class)=%d != payload(%d)", sumClass, a.PayloadBytes)
+	}
+	return nil
+}
+
 // stackFrame tracks downward BPF stack frame allocations with a useful zero value.
 type stackFrame struct {
-	used   int
-	limit  int // 0 implies MaxStackBytes
-	fnName string
+	used         int
+	limit        int // 0 implies MaxStackBytes
+	fnName       string
+	track        bool
+	reservations []FrameReservation
 }
 
 func (f *stackFrame) bytes() int {
@@ -737,6 +832,10 @@ func (f *stackFrame) bytes() int {
 }
 
 func (f *stackFrame) alloc(size, alignment int) (int16, error) {
+	return f.allocClass(FrameClassOther, size, alignment)
+}
+
+func (f *stackFrame) allocClass(class FrameSlotClass, size, alignment int) (int16, error) {
 	if alignment < 1 {
 		alignment = 1
 	}
@@ -744,7 +843,8 @@ func (f *stackFrame) alloc(size, alignment int) (int16, error) {
 	if limit <= 0 || limit > maxStackBytes {
 		limit = maxStackBytes
 	}
-	next := alignTo(f.used+size, alignment)
+	before := f.used
+	next := alignTo(before+size, alignment)
 	if next > limit {
 		fn := f.fnName
 		if fn == "" {
@@ -753,7 +853,37 @@ func (f *stackFrame) alloc(size, alignment int) (int16, error) {
 		return 0, FormatError("%s stack frame requires %d bytes; FunctionPlan limit is %d", fn, next, limit)
 	}
 	f.used = next
+	if f.track {
+		growth := next - before
+		f.reservations = append(f.reservations, FrameReservation{
+			Class:           class,
+			RequestedBytes:  size,
+			Alignment:       alignment,
+			HighWaterBefore: before,
+			HighWaterAfter:  next,
+			Growth:          growth,
+			Padding:         growth - size,
+		})
+	}
 	return int16(-f.used), nil
+}
+
+func (f *stackFrame) accounting() FrameAccounting {
+	acc := FrameAccounting{
+		FinalBytes:       f.used,
+		ReservationCount: len(f.reservations),
+	}
+	for _, r := range f.reservations {
+		if r.Growth != r.HighWaterAfter-r.HighWaterBefore || r.Padding != r.Growth-r.RequestedBytes || r.Padding < 0 || r.Class >= FrameClassCount {
+			acc.InvalidEvents++
+			continue
+		}
+		acc.TotalGrowth += r.Growth
+		acc.PayloadBytes += r.RequestedBytes
+		acc.PaddingBytes += r.Padding
+		acc.ByClass[r.Class] += r.RequestedBytes
+	}
+	return acc
 }
 
 // featureLowerer encapsulates subsystem-specific register reservation, stack
@@ -1001,6 +1131,8 @@ type backendMetrics struct {
 	stackStores               int
 	scalarSpillValues         int
 	scalarSpillSlots          int
+	eligibleSpills            int
+	forcedStackPhis           int
 	superoptRulesApplied      int
 	refine                    RefineDiagnostics
 }
@@ -1100,6 +1232,10 @@ func (b *backend) allocateValueSlotIR(value *ValueIR) (int16, error) {
 	if value == nil {
 		return 0, FormatError("cannot allocate a slot for a missing IR value")
 	}
+	class := FrameClassSpill
+	if value.Def != nil && value.Def.Operation == IROpPhi {
+		class = FrameClassPhi
+	}
 	if b.collectMetrics && isScalar(value.Type) {
 		b.metrics.scalarSpillValues++
 	}
@@ -1110,7 +1246,7 @@ func (b *backend) allocateValueSlotIR(value *ValueIR) (int16, error) {
 		if offset := b.spillSlots[color]; offset != 0 {
 			return offset, nil
 		}
-		offset, err := b.allocate(8)
+		offset, err := b.allocateClass(class, 8, 8)
 		if err != nil {
 			return 0, err
 		}
@@ -1120,7 +1256,7 @@ func (b *backend) allocateValueSlotIR(value *ValueIR) (int16, error) {
 		}
 		return offset, nil
 	}
-	offset, err := b.allocate(8)
+	offset, err := b.allocateClass(class, 8, 8)
 	if err == nil && isScalar(value.Type) && b.collectMetrics {
 		b.metrics.scalarSpillSlots++
 	}
@@ -1134,7 +1270,7 @@ func (b *backend) allocateColoredWordSlot(color int) (int16, error) {
 	if offset := b.spillSlots[color]; offset != 0 {
 		return offset, nil
 	}
-	offset, err := b.allocate(8)
+	offset, err := b.allocateClass(FrameClassDescriptor, 8, 8)
 	if err != nil {
 		return 0, err
 	}
@@ -1367,6 +1503,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		frame: stackFrame{
 			limit:  functionPlan.Budget.StackLimit,
 			fnName: frameName,
+			track:  collectMetrics,
 		},
 		features:                features,
 		irFunction:              analysis.IrFunction,
@@ -1567,6 +1704,17 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	}
 	b.scalarSpillColorsIR = spillColorsIR
 	b.spillSlots = make([]int16, spillColorCount)
+	if collectMetrics {
+		for _, iv := range scalarAllocation.intervals {
+			if iv.regAllowed {
+				if _, ok := scalarAllocation.registers[iv.value]; !ok {
+					b.metrics.eligibleSpills++
+				}
+			} else if v := functionIR.Value(iv.value); v != nil && v.Def != nil && v.Def.Operation == IROpPhi && (isScalar(v.Type) || isPointerType(v.Type)) {
+				b.metrics.forcedStackPhis++
+			}
+		}
+	}
 	allocColors, allocGroups := colorNonEscapingAllocs(functionIR, analysis.OmittedRangeInstrsIR, sizes, scalarAllocation.intervals, func(inst *InstructionIR) bool {
 		_, planned := b.scratchpadAlloc(inst)
 		return planned
@@ -1603,14 +1751,14 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		}
 		if key > 0 {
 			var err error
-			b.resourceScratch.key, err = b.allocateAligned(key, 8)
+			b.resourceScratch.key, err = b.allocateClass(FrameClassMapScratch, key, 8)
 			if err != nil {
 				return nil, err
 			}
 		}
 		if value > 0 {
 			var err error
-			b.resourceScratch.value, err = b.allocateAligned(value, 8)
+			b.resourceScratch.value, err = b.allocateClass(FrameClassMapScratch, value, 8)
 			if err != nil {
 				return nil, err
 			}
@@ -1624,7 +1772,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 	var sharedDynamicObjectTuple localStorage
 	sharedDynamicObjectTupleAllocated := false
 	if entry && (contract.PreserveContext || b.usesContextScalarHelper() || cfg.SessionProbe != nil || cfg.SessionReturnTarget != nil) {
-		contextSlot, err := b.allocate(8)
+		contextSlot, err := b.allocateClass(FrameClassContext, 8, 8)
 		if err != nil {
 			return nil, wrapSourceError(fset, functionIR.Pos, err)
 		}
@@ -2468,7 +2616,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					if localOffset == 0 {
 						group := allocGroups[color]
 						var err error
-						localOffset, err = b.allocateAligned(group.size, group.alignment)
+						localOffset, err = b.allocateClass(FrameClassLocal, group.size, group.alignment)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
@@ -2477,7 +2625,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					b.localsIR[instructionIR.ID] = localStorage{offset: localOffset, size: size}
 					continue
 				}
-				localOffset, err := b.allocateAligned(size, alignment)
+				localOffset, err := b.allocateClass(FrameClassLocal, size, alignment)
 				if err != nil {
 					return nil, wrapSourceError(fset, instructionIR.Position, err)
 				}
@@ -2691,14 +2839,14 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					offset = aggGroupOffsets[color]
 					if offset == 0 {
 						group := aggGroups[color]
-						offset, err = b.allocateAligned(group.size, group.alignment)
+						offset, err = b.allocateClass(FrameClassAggregate, group.size, group.alignment)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
 						aggGroupOffsets[color] = offset
 					}
 				} else {
-					offset, err = b.allocateAligned(layout.Size, layout.Alignment)
+					offset, err = b.allocateClass(FrameClassAggregate, layout.Size, layout.Alignment)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -2720,7 +2868,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					if offset == 0 {
 						group := aggGroups[color]
 						var err error
-						offset, err = b.allocateAligned(group.size, group.alignment)
+						offset, err = b.allocateClass(FrameClassAggregate, group.size, group.alignment)
 						if err != nil {
 							return nil, wrapSourceError(fset, instructionIR.Position, err)
 						}
@@ -2728,7 +2876,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 					}
 				} else {
 					var err error
-					offset, err = b.allocateAligned(size, alignment)
+					offset, err = b.allocateClass(FrameClassAggregate, size, alignment)
 					if err != nil {
 						return nil, wrapSourceError(fset, instructionIR.Position, err)
 					}
@@ -2877,7 +3025,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 		}
 	}
 	if functionCallsSubprogram(b.irFunction, b.callSymbolsIR) {
-		offset, err := b.allocate(8 * len(calleeSavedRegisters))
+		offset, err := b.allocateClass(FrameClassCallSave, 8*len(calleeSavedRegisters), 8)
 		if err != nil {
 			return nil, wrapSourceError(fset, functionIR.Pos, err)
 		}
@@ -11805,8 +11953,11 @@ type BackendMetrics struct {
 	SSAStackValues            int
 	ScalarSpillValues         int
 	ScalarSpillSlots          int
+	EligibleSpills            int
+	ForcedStackPhis           int
 	SuperoptRulesApplied      int
 	Refine                    RefineDiagnostics
+	Frame                     FrameAccounting
 }
 
 // NewBackend creates a BPF lowering backend for one function.
@@ -11893,8 +12044,11 @@ func (b *backend) FinishMetrics(symbol string, insns asm.Instructions) BackendMe
 		SSAStackValues:            len(b.slotsIR) + len(b.aggregatesIR),
 		ScalarSpillValues:         b.metrics.scalarSpillValues,
 		ScalarSpillSlots:          b.metrics.scalarSpillSlots,
+		EligibleSpills:            b.metrics.eligibleSpills,
+		ForcedStackPhis:           b.metrics.forcedStackPhis,
 		SuperoptRulesApplied:      b.metrics.superoptRulesApplied,
 		Refine:                    b.metrics.refine,
+		Frame:                     b.frame.accounting(),
 	}
 }
 

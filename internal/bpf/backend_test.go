@@ -144,6 +144,36 @@ func TestEmitScalarLoadAndNormalizeCanonicalWidths(t *testing.T) {
 	}
 }
 
+func TestFrameAccountingReconcilesPaddingAndClasses(t *testing.T) {
+	var f stackFrame
+	f.track = true
+	if _, err := f.allocClass(FrameClassLocal, 5, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.allocClass(FrameClassSpill, 8, 8); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.allocClass(FrameClassCallSave, 32, 8); err != nil {
+		t.Fatal(err)
+	}
+	acc := f.accounting()
+	if err := acc.Reconcile(); err != nil {
+		t.Fatalf("Reconcile() failed: %v", err)
+	}
+	if acc.FinalBytes != 48 || acc.PayloadBytes != 45 || acc.PaddingBytes != 3 {
+		t.Fatalf("accounting = (final=%d payload=%d pad=%d), want (48, 45, 3)", acc.FinalBytes, acc.PayloadBytes, acc.PaddingBytes)
+	}
+	if acc.ByClass[FrameClassLocal] != 5 || acc.ByClass[FrameClassSpill] != 8 || acc.ByClass[FrameClassCallSave] != 32 {
+		t.Fatalf("unexpected ByClass: %+v", acc.ByClass)
+	}
+	// Verify tampering with FinalBytes causes Reconcile() to fail with zero residual tolerance.
+	bad := acc
+	bad.FinalBytes++
+	if err := bad.Reconcile(); err == nil {
+		t.Fatalf("Reconcile() accepted unexplained 1-byte residual")
+	}
+}
+
 func TestLoweringEmitsOnlyReferencedPhiEdgeStubs(t *testing.T) {
 	function := &FunctionIR{}
 	from := &BlockIR{Function: function, Index: 0}

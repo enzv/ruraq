@@ -88,17 +88,21 @@ func (b *backend) lowerKernelFieldReadIR(load, field *InstructionIR, access kern
 }
 
 func (b *backend) allocate(size int) (int16, error) {
-	return b.frame.alloc(size, 8)
+	return b.allocateClass(FrameClassOther, size, 8)
 }
 
 func (b *backend) allocateAligned(size, alignment int) (int16, error) {
+	return b.allocateClass(FrameClassOther, size, alignment)
+}
+
+func (b *backend) allocateClass(class FrameSlotClass, size, alignment int) (int16, error) {
 	if b.frame.limit == 0 && b.functionPlan.Budget.StackLimit > 0 {
 		b.frame.limit = b.functionPlan.Budget.StackLimit
 	}
 	if b.frame.fnName == "" && b.functionPlan.Function != nil {
 		b.frame.fnName = qualifiedFunctionIR(b.functionPlan.Function)
 	}
-	return b.frame.alloc(size, alignment)
+	return b.frame.allocClass(class, size, alignment)
 }
 
 func (b *backend) lowerFieldAddrIR(address *InstructionIR) error {

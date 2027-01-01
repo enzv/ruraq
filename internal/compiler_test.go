@@ -20536,3 +20536,29 @@ func TestCompileCommLargeFrame(t *testing.T) {
 		}
 	}
 }
+
+func TestFrameAccountingReconcilesAcrossCompileObjects(t *testing.T) {
+	reqs := compileBenchmarkRequests(t)
+	comp := newCompiler()
+	for _, item := range reqs {
+		plain, err := comp.compileObject(item.path, item.entry, item.kind, item.opts)
+		if err != nil {
+			t.Fatalf("compileObject(%s): %v", item.entry, err)
+		}
+		measured, fns, err := comp.compileObjectWithMetrics(item.path, item.entry, item.kind, item.opts)
+		if err != nil {
+			t.Fatalf("compileObjectWithMetrics(%s): %v", item.entry, err)
+		}
+		if !bytes.Equal(plain, measured) {
+			t.Fatalf("%s: diagnostics altered emitted ELF bytes (%d vs %d)", item.entry, len(plain), len(measured))
+		}
+		for _, fn := range fns {
+			if err := fn.Frame.Reconcile(); err != nil {
+				t.Fatalf("%s/%s: %v", item.entry, fn.Function, err)
+			}
+			if fn.Frame.FinalBytes != fn.StackBytes {
+				t.Fatalf("%s/%s: frame final %d != StackBytes %d", item.entry, fn.Function, fn.Frame.FinalBytes, fn.StackBytes)
+			}
+		}
+	}
+}
