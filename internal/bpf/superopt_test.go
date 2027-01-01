@@ -1326,3 +1326,168 @@ func TestMacroOpAtomicRMWConcurrencyAudit(t *testing.T) {
 		t.Fatalf("macro-op-atomic-rmw wrongly matched unaligned offset")
 	}
 }
+
+func TestKnownZeroAND32Elision(t *testing.T) {
+	initRegs := isa.InitialVerifyRegsForContract(true, ebpf.XDP)
+	opts := isa.VerifyOptions{}
+
+	checkSameSemantics := func(t *testing.T, orig, opt asm.Instructions, inputs []uint64) {
+		t.Helper()
+		for _, in := range inputs {
+			var sOrig, sOpt isa.VMState
+			sOrig.Regs[asm.R10] = isa.MaxStackBytes
+			sOrig.Regs[asm.R1] = in
+			sOrig.Stack[isa.MaxStackBytes-8] = byte(in)
+			sOrig.Stack[isa.MaxStackBytes-7] = byte(in >> 8)
+			sOpt = sOrig
+			if err := isa.Interpret(orig, &sOrig, 64); err != nil {
+				t.Fatalf("interpret orig(in=%#x): %v", in, err)
+			}
+			if err := isa.Interpret(opt, &sOpt, 64); err != nil {
+				t.Fatalf("interpret opt(in=%#x): %v", in, err)
+			}
+			if sOrig.Regs[asm.R0] != sOpt.Regs[asm.R0] {
+				t.Fatalf("in=%#x: orig R0=%#x != opt R0=%#x", in, sOrig.Regs[asm.R0], sOpt.Regs[asm.R0])
+			}
+		}
+	}
+
+	// Positive cases: redundant AND32 must be eliminated.
+	t.Run("LDXB_followed_by_AND32_255", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.StoreImm(asm.R10, -8, 0xab, asm.Byte),
+			asm.LoadMem(asm.R0, asm.R10, -8, asm.Byte),
+			asm.And.Imm32(asm.R0, 0xff),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 8, initRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, changed := refineBytecodePass(prog, attrs, nil, nil, true)
+		if !changed || len(opt) >= len(prog) {
+			t.Fatalf("expected LDXB+AND32 255 elision, len %d -> %d (changed=%v)", len(prog), len(opt), changed)
+		}
+		checkSameSemantics(t, prog, opt, []uint64{0, 1, 0xff, 0xffffffff000000ab})
+	})
+
+	t.Run("Repeated_AND32_with_intervening_insn", func(t *testing.T) {
+		masks := []int32{0, 1, 0x7f, 0x80, 0xff, 0xffff, 0x7fffffff, -0x80000000, -1}
+		for _, m := range masks {
+			scRegs := initRegs
+			scRegs[asm.R3] = isa.ScalarRegAttr()
+			prog := asm.Instructions{
+				asm.Mov.Reg(asm.R0, asm.R3),
+				asm.Mov.Imm(asm.R2, 7),
+				asm.And.Imm32(asm.R0, m),
+				asm.Add.Imm(asm.R2, 1),
+				asm.And.Imm32(asm.R0, m),
+				asm.Return(),
+			}
+			attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, scRegs, opts)
+			if err != nil {
+				t.Fatalf("mask=%#x analyze: %v", uint32(m), err)
+			}
+			opt, changed := refineBytecodePass(prog, attrs, nil, nil, true)
+			if !changed {
+				t.Fatalf("mask=%#x: expected second AND32 to be elided", uint32(m))
+			}
+			andCount := 0
+			for _, ins := range opt {
+				if ins.OpCode == asm.And.Op32(asm.ImmSource) {
+					andCount++
+				}
+			}
+			if m != 0 && andCount != 1 {
+				t.Fatalf("mask=%#x: got %d AND32 insns, want 1", uint32(m), andCount)
+			}
+		}
+	})
+
+	// Negative cases: MUST NOT elide AND32!
+	t.Run("UnknownHighBits_AND32_0xffffffff_preserved", func(t *testing.T) {
+		scRegs := initRegs
+		scRegs[asm.R3] = isa.ScalarRegAttr()
+		prog := asm.Instructions{
+			asm.Mov.Reg(asm.R0, asm.R3),
+			asm.And.Imm32(asm.R0, -1), // 0xffffffff: zeroes bits 32..63!
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, scRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		hasAnd32 := false
+		for _, ins := range opt {
+			if ins.OpCode == asm.And.Op32(asm.ImmSource) {
+				hasAnd32 = true
+			}
+		}
+		if !hasAnd32 {
+			t.Fatalf("AND32 0xffffffff on unknown 64-bit scalar was wrongly elided!")
+		}
+		// Counterexample x = 0xFFFFFFFF00000001 must produce 1, not x.
+		var s isa.VMState
+		s.Regs[asm.R3] = 0xFFFFFFFF00000001
+		if err := isa.Interpret(opt, &s, 16); err != nil {
+			t.Fatal(err)
+		}
+		if s.Regs[asm.R0] != 1 {
+			t.Fatalf("R0 = %#x, want 1", s.Regs[asm.R0])
+		}
+	})
+
+	t.Run("HoleMask_Range0to5_AND32_5_preserved", func(t *testing.T) {
+		scRegs := initRegs
+		scRegs[asm.R3] = isa.ScalarRegAttr()
+		// Join of 2 and 4 gives range [2, 4] <= 5, but 2 & 5 == 0 != 2!
+		prog := asm.Instructions{
+			asm.JEq.Imm(asm.R3, 0, "branch_four"),
+			asm.Mov.Imm(asm.R0, 2),
+			asm.Ja.Label("join"),
+			asm.Mov.Imm(asm.R0, 4).WithSymbol("branch_four"),
+			asm.And.Imm32(asm.R0, 5).WithSymbol("join"),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, scRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		var s isa.VMState
+		s.Regs[asm.R3] = 1 // takes R0=2 branch; 2 & 5 must be 0
+		if err := isa.Interpret(opt, &s, 16); err != nil {
+			t.Fatal(err)
+		}
+		if s.Regs[asm.R0] != 0 {
+			t.Fatalf("hole mask AND32 5 on 2 produced %d, want 0", s.Regs[asm.R0])
+		}
+	})
+
+	t.Run("Join_1_and_257_AND32_255_preserved", func(t *testing.T) {
+		scRegs := initRegs
+		scRegs[asm.R3] = isa.ScalarRegAttr()
+		prog := asm.Instructions{
+			asm.JEq.Imm(asm.R3, 0, "branch_257"),
+			asm.Mov.Imm(asm.R0, 1),
+			asm.Ja.Label("join"),
+			asm.Mov.Imm(asm.R0, 257).WithSymbol("branch_257"),
+			asm.And.Imm32(asm.R0, 255).WithSymbol("join"),
+			asm.Return(),
+		}
+		attrs, err := isa.AnalyzeAndVerifyWithOptions(prog, 0, scRegs, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, _ := refineBytecodePass(prog, attrs, nil, nil, true)
+		var s isa.VMState
+		s.Regs[asm.R3] = 0 // takes 257; 257 & 255 must be 1
+		if err := isa.Interpret(opt, &s, 16); err != nil {
+			t.Fatal(err)
+		}
+		if s.Regs[asm.R0] != 1 {
+			t.Fatalf("AND32 255 on 257 produced %d, want 1", s.Regs[asm.R0])
+		}
+	})
+}

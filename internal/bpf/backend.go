@@ -4703,6 +4703,18 @@ func refineBytecodePass(insns asm.Instructions, attrs []insnAttr, coreSymbols ma
 			}
 		}
 
+		// KnownZero ALU32 mask elision: `wX &= imm` computes x & uint64(uint32(imm));
+		// if every bit outside the zero-extended 32-bit mask is already proven zero
+		// (including bits 32..63), the instruction is an identity on all 64 bits.
+		if op == asm.And.Op32(asm.ImmSource) && inst.Offset == 0 && inst.Reference() == "" && canDrop(i) {
+			ra := attrs[i].Regs[inst.Dst]
+			mask := uint64(uint32(inst.Constant))
+			if ra.Initialized && ra.Class == VerifierScalar && (^mask&^ra.Bits.KnownZero) == 0 {
+				drop(i)
+				continue
+			}
+		}
+
 		// Narrow pure LD_IMM64 constants (src == 0, no reference) into 1-slot MovImm / MovImm32.
 		if class == asm.LdClass && op == asm.LoadImmOp(asm.DWord) && inst.Reference() == "" && inst.Src == 0 && !pinned(i) {
 			if inst.Constant >= math.MinInt32 && inst.Constant <= math.MaxInt32 {
