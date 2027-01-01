@@ -636,7 +636,11 @@ func (e *emitter) mark(symbol string) {
 
 func (e *emitter) emit(instructions ...asm.Instruction) {
 	for _, instruction := range instructions {
+		if instruction.Symbol() != "" {
+			e.canonicalRegisterMask = 0
+		}
 		if len(e.pendingSymbols) != 0 {
+			e.canonicalRegisterMask = 0
 			symbol := instruction.Symbol()
 			if symbol == "" {
 				symbol = e.pendingSymbols[0]
@@ -671,18 +675,16 @@ func (e *emitter) emit(instructions ...asm.Instruction) {
 }
 
 func (e *emitter) invalidateCanonical(instruction asm.Instruction) {
-	switch instruction.OpCode.Class() {
-	case asm.ALUClass, asm.ALU64Class, asm.LdClass, asm.LdXClass:
-		if instruction.Dst <= asm.R10 {
-			e.canonicalRegisterMask &^= uint16(1) << uint(instruction.Dst)
-		}
-	case asm.JumpClass, asm.Jump32Class:
-		if instruction.OpCode.JumpOp() == asm.Call {
-			for register := asm.R0; register <= asm.R5; register++ {
-				e.canonicalRegisterMask &^= uint16(1) << uint(register)
-			}
-		}
+	eff := isa.Current.Instructions.Effect(instruction)
+	// Straight-line region barrier: clear all canonical facts across any
+	// control-flow transfer (branch, jump, exit) or call.
+	if eff.IsBranch || eff.IsJump || eff.IsExit || eff.IsCall {
+		e.canonicalRegisterMask = 0
+		return
 	}
+	// Clear every register written directly or implicitly (including atomic
+	// fetch WritesSrc and CmpXchg WritesR0).
+	e.canonicalRegisterMask &^= isa.InsnWriteMask(instruction)
 }
 
 func (e *emitter) loadStack(dst asm.Register, off int16, size asm.Size) {
@@ -1496,7 +1498,7 @@ func newBackend(cfg BackendConfig) (*backend, error) {
 			functionSym:           functionSymbol,
 			symbolAliases:         make(map[string]string),
 			collectMetrics:        collectMetrics,
-			allowCanonicalElision: !hasControlFlowCycleIR(analysis.IrFunction.Blocks),
+			allowCanonicalElision: true,
 		},
 		frame: stackFrame{
 			limit:  functionPlan.Budget.StackLimit,

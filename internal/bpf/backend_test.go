@@ -219,6 +219,101 @@ func TestSubprogramCallPreservesR6ToR9WithoutManualSaveArea(t *testing.T) {
 	}
 }
 
+func TestLocalCanonicalElisionBarriersInCyclicRegions(t *testing.T) {
+	u8 := types.Typ[types.Uint8]
+
+	// 1. Direct WithSymbol attachment clears canonical facts (loop header barrier).
+	t.Run("DirectSymbolClearsFacts", func(t *testing.T) {
+		var b backend
+		b.allowCanonicalElision = true
+		b.symbolAliases = make(map[string]string)
+		b.rememberCanonical(asm.R0, u8)
+		b.emit(asm.Mov.Reg(asm.R1, asm.R2).WithSymbol("loop_hdr"))
+		before := len(b.code)
+		b.normalize(asm.R0, u8)
+		if len(b.code) == before {
+			t.Fatalf("WithSymbol did not clear canonical fact for R0")
+		}
+	})
+
+	// 2. Conditional branch, jump, and call act as conservative straight-line barriers.
+	t.Run("BranchAndCallBarriers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			ins  asm.Instruction
+		}{
+			{"branch", asm.JEq.Imm(asm.R2, 0, "target")},
+			{"jump", asm.Ja.Label("target")},
+			{"call", asm.FnGetSmpProcessorId.Call()},
+		} {
+			var b backend
+			b.allowCanonicalElision = true
+			b.symbolAliases = make(map[string]string)
+			b.rememberCanonical(asm.R6, u8)
+			b.emit(tc.ins)
+			before := len(b.code)
+			b.normalize(asm.R6, u8)
+			if len(b.code) == before {
+				t.Fatalf("%s did not clear canonical fact on R6", tc.name)
+			}
+		}
+	})
+
+	// 3. Atomic fetch/xchg writes Src (and CmpXchg writes R0) and must invalidate them.
+	t.Run("AtomicFetchInvalidatesSrc", func(t *testing.T) {
+		var b backend
+		b.allowCanonicalElision = true
+		b.symbolAliases = make(map[string]string)
+		b.rememberCanonical(asm.R2, u8)
+		b.emit(asm.Xchg.Mem(asm.R1, asm.R2, asm.DWord, 0))
+		before := len(b.code)
+		b.normalize(asm.R2, u8)
+		if len(b.code) == before {
+			t.Fatalf("atomic Xchg did not invalidate canonical fact on Src register R2")
+		}
+	})
+
+	// 4. Loop with back-edge writing 0x100 must NOT elide header normalization,
+	// while a repeated normalization inside the straight-line body IS elided.
+	t.Run("LoopBackEdgeDirtyValuePreserved", func(t *testing.T) {
+		var b backend
+		b.sizes = types.SizesFor("gc", "amd64")
+		b.allowCanonicalElision = true
+		b.symbolAliases = make(map[string]string)
+		b.emit(asm.Mov.Imm(asm.R6, 0x05))
+		b.normalize(asm.R6, u8) // R6 canonical u8 before loop
+		b.emit(asm.Mov.Imm(asm.R7, 2)) // trip counter = 2
+		b.mark("loop_hdr")
+		// Header must normalize R6 because back-edge sets R6 = 0x105!
+		hdrBefore := len(b.code)
+		b.normalize(asm.R6, u8)
+		if len(b.code) == hdrBefore {
+			t.Fatalf("header normalization was wrongly elided across loop_hdr label")
+		}
+		// Second normalization immediately inside straight-line body IS elided.
+		bodyBefore := len(b.code)
+		b.normalize(asm.R6, u8)
+		if len(b.code) != bodyBefore {
+			t.Fatalf("straight-line body repeated normalization was not elided")
+		}
+		b.emit(
+			asm.Add.Imm(asm.R6, 0x100), // dirty upper byte on back-edge
+			asm.Sub.Imm(asm.R7, 1),
+			asm.JNE.Imm(asm.R7, 0, "loop_hdr"),
+			asm.Mov.Reg(asm.R0, asm.R6),
+			asm.Return(),
+		)
+		var st isa.VMState
+		if err := isa.Interpret(b.code, &st, 64); err != nil {
+			t.Fatalf("interpret loop: %v", err)
+		}
+		// Trip 1: R6 = 5 -> norm 5 -> +0x100 = 0x105; Trip 2: norm 5 -> +0x100 = 0x105.
+		if st.Regs[asm.R0] != 0x105 {
+			t.Fatalf("loop result R0 = %#x, want 0x105", st.Regs[asm.R0])
+		}
+	})
+}
+
 func TestLoweringEmitsOnlyReferencedPhiEdgeStubs(t *testing.T) {
 	function := &FunctionIR{}
 	from := &BlockIR{Function: function, Index: 0}
