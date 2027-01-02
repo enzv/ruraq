@@ -484,6 +484,12 @@ func allocateScalars(function *FunctionIR, analysis *functionAnalysis, reservedR
 			markLiveBlock(id, value.Def.Block)
 			if extractPos, ok := extractResultPosition(value, positions); ok {
 				start = extractPos
+				if value.Def.Block == nil || extractPos < blockStarts[value.Def.Block] || extractPos > blockEnds[value.Def.Block] {
+					// Materializing a tuple extract (such as IROpSelect, IROpNext,
+					// or comma-ok channel receive) in an earlier block leaves
+					// intermediate CFG blocks absent from block-level liveness.
+					allBlocks = true
+				}
 			}
 			if value.Def.Operation == IROpPhi {
 				// Phi slots are written on every predecessor edge before entering

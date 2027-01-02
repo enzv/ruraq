@@ -464,3 +464,67 @@ func TestAllocateScalarsDiamondDisjointSharingVerifiedByOracle(t *testing.T) {
 		t.Fatalf("expected eOut (%s) to share register with v1 (%s) or v2 (%s)", alloc.registers[eOut.ID], alloc.registers[v1.ID], alloc.registers[v2.ID])
 	}
 }
+
+func TestAllocateScalarsCrossBlockSelectExtractConservativelyInterferes(t *testing.T) {
+	// Regression test: an IROpExtract of an IROpSelect in a successor block
+	// has its live start moved back to the IROpSelect block via
+	// extractResultPosition. Any value live in an intermediate block between
+	// IROpSelect and IROpExtract MUST NOT share a register with the extract.
+	u64 := types.Typ[types.Uint64]
+	u8 := types.Typ[types.Uint8]
+	fn := &FunctionIR{Values: []*ValueIR{nil}}
+	entry := &BlockIR{Index: 0, Function: fn}
+	mid := &BlockIR{Index: 1, Function: fn}
+	useBlk := &BlockIR{Index: 2, Function: fn}
+	fn.Blocks = []*BlockIR{entry, mid, useBlk}
+	entry.Successors = []*BlockIR{mid}
+	mid.Predecessors, mid.Successors = []*BlockIR{entry}, []*BlockIR{useBlk}
+	useBlk.Predecessors = []*BlockIR{mid}
+
+	addParam := func() ValueID {
+		id := ValueID(len(fn.Values))
+		fn.Values = append(fn.Values, &ValueIR{ID: id, Kind: ValParam, Type: u64, Function: fn})
+		fn.Params = append(fn.Params, id)
+		return id
+	}
+	addOp := func(b *BlockIR, op IROperation, typ types.Type, args ...ValueID) *InstructionIR {
+		id := ValueID(len(fn.Values))
+		inst := &InstructionIR{ID: id, Operation: op, Type: typ, Args: args, Block: b}
+		fn.Values = append(fn.Values, &ValueIR{ID: id, Kind: ValInstr, Type: typ, Function: fn, Def: inst})
+		b.Instructions = append(b.Instructions, inst)
+		return inst
+	}
+
+	p0 := addParam()
+	tupleType := types.NewTuple(types.NewVar(0, nil, "idx", u64), types.NewVar(0, nil, "val", u8))
+	sel := addOp(entry, IROpSelect, tupleType)
+	entry.Instructions = append(entry.Instructions, &InstructionIR{Block: entry, Operation: IROpJump, Targets: []*BlockIR{mid}})
+
+	midVal := addOp(mid, IROpBinOp, u64, p0, p0)
+	mid.Instructions = append(mid.Instructions, &InstructionIR{Block: mid, Operation: IROpJump, Targets: []*BlockIR{useBlk}})
+
+	ext := addOp(useBlk, IROpExtract, u8, sel.ID)
+	res := addOp(useBlk, IROpBinOp, u64, midVal.ID, ext.ID)
+	useBlk.Instructions = append(useBlk.Instructions, &InstructionIR{Block: useBlk, Operation: IROpReturn, Args: []ValueID{res.ID}})
+
+	for _, b := range fn.Blocks {
+		for _, inst := range b.Instructions {
+			for _, a := range inst.Args {
+				if v := fn.Value(a); v != nil {
+					v.Users = append(v.Users, inst)
+				}
+			}
+		}
+	}
+
+	// With only R6 available (R7, R8, R9 reserved), ext and midVal overlap
+	// across mid and MUST NOT both be assigned R6.
+	alloc := allocateScalars(fn, nil, asm.R7, asm.R8, asm.R9)
+	spills, _ := colorSpilledScalars(alloc.intervals, alloc.registers)
+	if err := verifyScalarAllocation(alloc, spills, asm.R7, asm.R8, asm.R9); err != nil {
+		t.Fatalf("verifyScalarAllocation: %v", err)
+	}
+	if alloc.registers[ext.ID] != 0 && alloc.registers[ext.ID] == alloc.registers[midVal.ID] {
+		t.Fatalf("cross-block select extract %d and intermediate value %d wrongly shared %s", ext.ID, midVal.ID, alloc.registers[ext.ID])
+	}
+}
