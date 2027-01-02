@@ -21074,3 +21074,239 @@ func UnsafeForwardWrite(_ *ruraq.Syscall) error {
 	anDir := writeTempRuraqModule(t, map[string]string{"wrap.go": anSrc})
 	analysistest.Run(t, anDir, Analyzer, ".")
 }
+
+func TestErrnoReturnPropagationVMHarness(t *testing.T) {
+	btfSpec := writeSyntheticKsockBTF(t)
+	src := `package sample
+
+import (
+	"net"
+	"net/netip"
+	"sync/atomic"
+
+	"ruraq.dev"
+)
+
+type Destination struct {
+	IP   [4]byte
+	Port uint16
+}
+
+type Slot struct {
+	Conn atomic.Pointer[net.UDPConn]
+}
+
+var (
+	Dst    [1]Destination
+	Socket [1]Slot
+)
+
+//go:noinline
+func forwardErr(err error) error {
+	return err
+}
+
+func Setup(_ *ruraq.Syscall) error {
+	dst := Dst[0]
+	addr := netip.AddrPortFrom(netip.AddrFrom4(dst.IP), dst.Port)
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return err
+	}
+	if old := Socket[0].Conn.Swap(conn); old != nil {
+		old.Close()
+	}
+	return nil
+}
+
+func SetupWrapped(_ *ruraq.Syscall) error {
+	dst := Dst[0]
+	addr := netip.AddrPortFrom(netip.AddrFrom4(dst.IP), dst.Port)
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return forwardErr(err)
+	}
+	if old := Socket[0].Conn.Swap(conn); old != nil {
+		old.Close()
+	}
+	return nil
+}
+`
+	modDir := writeTempRuraqModule(t, map[string]string{"setup.go": src})
+	srcPath := filepath.Join(modDir, "setup.go")
+	opts := &Options{License: "GPL", KernelBTF: btfSpec}
+
+	setupELF, err := newCompiler().CompileObject(srcPath, "Setup", ebpf.Syscall, opts)
+	if err != nil {
+		t.Fatalf("compile Setup: %v", err)
+	}
+	wrappedELF, err := newCompiler().CompileObject(srcPath, "SetupWrapped", ebpf.Syscall, opts)
+	if err != nil {
+		t.Fatalf("compile SetupWrapped: %v", err)
+	}
+
+	makeMaps := func(ip [4]byte, port uint16, initialSlot uint64) map[string]*isa.VMMap {
+		dstRaw := make([]byte, 8)
+		copy(dstRaw[0:4], ip[:])
+		binary.LittleEndian.PutUint16(dstRaw[4:6], port)
+		sockRaw := make([]byte, 8)
+		binary.LittleEndian.PutUint64(sockRaw[0:8], initialSlot)
+		return map[string]*isa.VMMap{
+			"Dst":    {Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1, Raw: dstRaw},
+			"Socket": {Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1, Raw: sockRaw},
+		}
+	}
+
+	// Synthetic VM test double for bpf_ksock_create/connect/release verifying
+	// dynamic kernel error propagation, single release, and slot preservation.
+	t.Run("CreateFailsENOMEM", func(t *testing.T) {
+		maps := makeMaps([4]byte{127, 0, 0, 1}, 5140, 0x1111)
+		var connectCalls int
+		var released []uint64
+		ctx := &isa.VMContext{
+			Maps: maps,
+			Kfunc: func(name string, r1, r2, r3, r4, r5 uint64, mem func(uint64, int) ([]byte, bool)) (uint64, bool) {
+				switch name {
+				case "bpf_ksock_create":
+					b, ok := mem(r3, 4)
+					if !ok {
+						t.Fatalf("bpf_ksock_create err_out memory unresolvable")
+					}
+					v := int32(-12) // -ENOMEM
+					binary.LittleEndian.PutUint32(b, uint32(v))
+					return 0, true
+				case "bpf_ksock_connect":
+					connectCalls++
+					return 0, true
+				case "bpf_ksock_release":
+					released = append(released, r1)
+					return 0, true
+				}
+				return 0, false
+			},
+		}
+		ret, err := isa.InterpretObject(setupELF, "Setup", ctx)
+		if err != nil {
+			t.Fatalf("InterpretObject(Setup): %v", err)
+		}
+		if got, want := int32(ret), int32(-12); got != want {
+			t.Fatalf("Setup() = %d, want %d (-ENOMEM)", got, want)
+		}
+		if connectCalls != 0 {
+			t.Fatalf("bpf_ksock_connect calls = %d, want 0", connectCalls)
+		}
+		if len(released) != 0 {
+			t.Fatalf("bpf_ksock_release calls = %v, want none", released)
+		}
+		if got := binary.LittleEndian.Uint64(maps["Socket"].Raw); got != 0x1111 {
+			t.Fatalf("Socket[0].Conn = %#x, want unchanged 0x1111", got)
+		}
+	})
+
+	t.Run("ConnectFailsENETUNREACHReleasesOnceAndPreservesSlot", func(t *testing.T) {
+		maps := makeMaps([4]byte{127, 0, 0, 1}, 5140, 0x1111)
+		const newHandle = uint64(0x2222)
+		var released []uint64
+		ctx := &isa.VMContext{
+			Maps: maps,
+			Kfunc: func(name string, r1, r2, r3, r4, r5 uint64, mem func(uint64, int) ([]byte, bool)) (uint64, bool) {
+				switch name {
+				case "bpf_ksock_create":
+					return newHandle, true
+				case "bpf_ksock_connect":
+					if r1 != newHandle {
+						t.Fatalf("bpf_ksock_connect handle = %#x, want %#x", r1, newHandle)
+					}
+					v := int64(-101) // -ENETUNREACH
+					return uint64(v), true
+				case "bpf_ksock_release":
+					released = append(released, r1)
+					return 0, true
+				}
+				return 0, false
+			},
+		}
+		ret, err := isa.InterpretObject(setupELF, "Setup", ctx)
+		if err != nil {
+			t.Fatalf("InterpretObject(Setup): %v", err)
+		}
+		if got, want := int32(ret), int32(-101); got != want {
+			t.Fatalf("Setup() = %d, want %d (-ENETUNREACH)", got, want)
+		}
+		if len(released) != 1 || released[0] != newHandle {
+			t.Fatalf("bpf_ksock_release calls = %#x, want [%#x]", released, newHandle)
+		}
+		if got := binary.LittleEndian.Uint64(maps["Socket"].Raw); got != 0x1111 {
+			t.Fatalf("Socket[0].Conn = %#x, want unchanged 0x1111", got)
+		}
+	})
+
+	t.Run("SuccessfulReplacementPublishesOnceAndReleasesPrevious", func(t *testing.T) {
+		maps := makeMaps([4]byte{127, 0, 0, 1}, 5140, 0x1111)
+		const newHandle = uint64(0x3333)
+		var released []uint64
+		ctx := &isa.VMContext{
+			Maps: maps,
+			Kfunc: func(name string, r1, r2, r3, r4, r5 uint64, mem func(uint64, int) ([]byte, bool)) (uint64, bool) {
+				switch name {
+				case "bpf_ksock_create":
+					return newHandle, true
+				case "bpf_ksock_connect":
+					return 0, true
+				case "bpf_ksock_release":
+					released = append(released, r1)
+					return 0, true
+				}
+				return 0, false
+			},
+		}
+		ret, err := isa.InterpretObject(setupELF, "Setup", ctx)
+		if err != nil {
+			t.Fatalf("InterpretObject(Setup): %v", err)
+		}
+		if int32(ret) != 0 {
+			t.Fatalf("Setup() = %d, want 0", int32(ret))
+		}
+		if got := binary.LittleEndian.Uint64(maps["Socket"].Raw); got != newHandle {
+			t.Fatalf("Socket[0].Conn = %#x, want %#x", got, newHandle)
+		}
+		if len(released) != 1 || released[0] != 0x1111 {
+			t.Fatalf("bpf_ksock_release calls = %#x, want [0x1111]", released)
+		}
+	})
+
+	t.Run("NoInlineSubprogramPreservesErrnoAcrossCallBoundary", func(t *testing.T) {
+		maps := makeMaps([4]byte{127, 0, 0, 1}, 5140, 0x1111)
+		const newHandle = uint64(0x4444)
+		var released []uint64
+		ctx := &isa.VMContext{
+			Maps: maps,
+			Kfunc: func(name string, r1, r2, r3, r4, r5 uint64, mem func(uint64, int) ([]byte, bool)) (uint64, bool) {
+				switch name {
+				case "bpf_ksock_create":
+					return newHandle, true
+				case "bpf_ksock_connect":
+					v := int64(-101) // -ENETUNREACH
+					return uint64(v), true
+				case "bpf_ksock_release":
+					released = append(released, r1)
+					return 0, true
+				}
+				return 0, false
+			},
+		}
+		ret, err := isa.InterpretObject(wrappedELF, "SetupWrapped", ctx)
+		if err != nil {
+			t.Fatalf("InterpretObject(SetupWrapped): %v", err)
+		}
+		if got, want := int32(ret), int32(-101); got != want {
+			t.Fatalf("SetupWrapped() = %d, want %d (-ENETUNREACH)", got, want)
+		}
+		if len(released) != 1 || released[0] != newHandle {
+			t.Fatalf("bpf_ksock_release calls = %#x, want [%#x]", released, newHandle)
+		}
+		if got := binary.LittleEndian.Uint64(maps["Socket"].Raw); got != 0x1111 {
+			t.Fatalf("Socket[0].Conn = %#x, want unchanged 0x1111", got)
+		}
+	})
+}

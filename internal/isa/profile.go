@@ -432,6 +432,7 @@ type VMContext struct {
 	Ctx             []byte
 	Maps            map[string]*VMMap
 	Helper          func(fn asm.BuiltinFunc, r1, r2, r3, r4, r5 uint64) (uint64, bool)
+	Kfunc           func(name string, r1, r2, r3, r4, r5 uint64, mem func(addr uint64, size int) ([]byte, bool)) (uint64, bool)
 }
 
 type vmRegion struct {
@@ -1900,6 +1901,14 @@ func (e *vm) resolve(base uint64, off int16, sz int, write, atomic bool) ([]byte
 func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 	r := &e.state.Regs
 	if in.IsKfuncCall() {
+		if e.ctx.Kfunc != nil {
+			if v, ok := e.ctx.Kfunc(in.Reference(), r[asm.R1], r[asm.R2], r[asm.R3], r[asm.R4], r[asm.R5], func(addr uint64, size int) ([]byte, bool) {
+				b, err := e.resolve(addr, 0, size, true, false)
+				return b, err == nil
+			}); ok {
+				return v, nil
+			}
+		}
 		p := r[asm.R1]
 		switch in.Reference() {
 		case "bpf_iter_num_new":
@@ -2111,6 +2120,14 @@ func (e *vm) callExt(in asm.Instruction) (uint64, error) {
 		}
 	}
 	switch fn {
+	case asm.FnKptrXchg:
+		slot, err := rd(r[asm.R1], 8, true)
+		if err != nil {
+			return 0, err
+		}
+		old := ReadLE(slot)
+		WriteLE(slot, r[asm.R2])
+		return old, nil
 	case asm.FnMapLookupElem, asm.FnMapUpdateElem, asm.FnMapDeleteElem:
 		k, err := rd(r[asm.R2], m.KeySize, false)
 		if err != nil {

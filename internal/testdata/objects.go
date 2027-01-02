@@ -785,6 +785,37 @@ func KsockInvalidAddr(_ *ruraq.Syscall) error {
 	return nil
 }
 
+func KsockInvalidAddrReturnErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return err
+	}
+	conn.Close()
+	return nil
+}
+
+//go:noinline
+func forwardKernelErrno(err error) error {
+	return err
+}
+
+func ProbeReadUserNullReturnErr(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func ProbeReadUserWrappedReturnErr(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return forwardKernelErrno(err)
+	}
+	return nil
+}
+
 func ObjectsTaskVPIDAndReadUser(_ *ruraq.Syscall) error {
 	task := ruraq.TaskFromVPID(1)
 	if task == nil {

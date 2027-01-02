@@ -11129,6 +11129,125 @@ func TestKsockInitFailure(t *testing.T) {
 	}
 }
 
+func TestKsockInvalidAddrReturnErr(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectKernelSocket)
+	requireKernelKsockSupport(t)
+	const name = "KsockInvalidAddrReturnErr"
+	coll := loadKernelFixturePackage(t, "testdata/objects.go", name, nil)
+	res, err := kernelSyscallProgramRun(t, coll.Programs[name])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := int32(res), -int32(unix.EINVAL); got != want {
+		t.Fatalf("%s() = %d, want %d", name, got, want)
+	}
+}
+
+func TestKsockSetupReturnErr(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectKernelSocket)
+	requireKernelKsockSupport(t)
+	conn1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn1.Close()
+	port1 := uint16(conn1.LocalAddr().(*net.UDPAddr).Port)
+
+	conn2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	port2 := uint16(conn2.LocalAddr().(*net.UDPAddr).Port)
+
+	type dstCfg struct {
+		IP   [4]byte
+		Port uint16
+	}
+	coll := loadKsockPrograms(t, nil, "KsockSetupReturnErr", "KsockSetupSend")
+	dstMap := coll.Maps["KsockSetupDst"]
+	if dstMap == nil {
+		t.Fatalf("missing KsockSetupDst map")
+	}
+
+	// Valid setup returns 0 and publishes a working UDP socket.
+	if err := dstMap.Update(uint32(0), dstCfg{IP: [4]byte{127, 0, 0, 1}, Port: port1}, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSetupReturnErr"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int32(res) != 0 {
+		t.Fatalf("KsockSetupReturnErr(valid1) = %d, want 0", int32(res))
+	}
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSetupSend"]); err != nil || int32(res) != 0 {
+		t.Fatalf("KsockSetupSend(1) = (%d, %v), want (0, nil)", int32(res), err)
+	}
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	n, _, err := conn1.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("conn1 ReadFromUDP = (%q, %v), want %q", string(buf[:n]), err, "ping")
+	}
+
+	// Invalid destination returns -EINVAL and leaves the published socket unchanged.
+	if err := dstMap.Update(uint32(0), dstCfg{}, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	res, err = kernelSyscallProgramRun(t, coll.Programs["KsockSetupReturnErr"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := int32(res), -int32(unix.EINVAL); got != want {
+		t.Fatalf("KsockSetupReturnErr(invalid) = %d, want %d", got, want)
+	}
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSetupSend"]); err != nil || int32(res) != 0 {
+		t.Fatalf("KsockSetupSend(after invalid) = (%d, %v), want (0, nil)", int32(res), err)
+	}
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = conn1.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("conn1 ReadFromUDP(after invalid) = (%q, %v), want %q", string(buf[:n]), err, "ping")
+	}
+
+	// Replacement with a second valid destination returns 0 and swaps cleanly.
+	if err := dstMap.Update(uint32(0), dstCfg{IP: [4]byte{127, 0, 0, 1}, Port: port2}, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	res, err = kernelSyscallProgramRun(t, coll.Programs["KsockSetupReturnErr"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int32(res) != 0 {
+		t.Fatalf("KsockSetupReturnErr(valid2) = %d, want 0", int32(res))
+	}
+	if res, err := kernelSyscallProgramRun(t, coll.Programs["KsockSetupSend"]); err != nil || int32(res) != 0 {
+		t.Fatalf("KsockSetupSend(2) = (%d, %v), want (0, nil)", int32(res), err)
+	}
+	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = conn2.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("conn2 ReadFromUDP = (%q, %v), want %q", string(buf[:n]), err, "ping")
+	}
+}
+
+func TestProbeReadUserNullReturnErr(t *testing.T) {
+	requireKernelObjectIntegration(t)
+	for _, name := range []string{"ProbeReadUserNullReturnErr", "ProbeReadUserWrappedReturnErr"} {
+		t.Run(name, func(t *testing.T) {
+			coll := loadKernelFixturePackage(t, "testdata/objects.go", name, nil)
+			res, err := kernelSyscallProgramRun(t, coll.Programs[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := int32(res), -int32(unix.EFAULT); got != want {
+				t.Fatalf("%s() = %d, want %d", name, got, want)
+			}
+		})
+	}
+}
+
 func TestKsockEmptyPayload(t *testing.T) {
 	testenv.SetSubject(t, testenv.SubjectKernelSocket)
 	requireKernelKsockSupport(t)

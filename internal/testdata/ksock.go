@@ -305,3 +305,47 @@ func KsockSlogTextExport(_ *ruraq.Syscall) error {
 	}
 	return nil
 }
+
+type KsockSetupDestination struct {
+	IP   [4]byte
+	Port uint16
+}
+
+type KsockSetupSlot struct {
+	Conn atomic.Pointer[net.UDPConn]
+}
+
+var (
+	KsockSetupDst  [1]KsockSetupDestination
+	KsockSetupSock [1]KsockSetupSlot
+)
+
+func KsockSetupReturnErr(_ *ruraq.Syscall) error {
+	dst := KsockSetupDst[0]
+	var addr netip.AddrPort
+	if dst.Port != 0 {
+		addr = netip.AddrPortFrom(netip.AddrFrom4(dst.IP), dst.Port)
+	}
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return err
+	}
+	if old := KsockSetupSock[0].Conn.Swap(conn); old != nil {
+		old.Close()
+	}
+	return nil
+}
+
+func KsockSetupSend(_ *ruraq.Syscall) error {
+	conn := KsockSetupSock[0].Conn.Load()
+	if conn == nil {
+		return syscall.ENOENT
+	}
+	defer conn.Close()
+	var payload [4]byte
+	payload[0], payload[1], payload[2], payload[3] = 'p', 'i', 'n', 'g'
+	if _, err := conn.Write(payload[:]); err != nil {
+		return syscall.EIO
+	}
+	return nil
+}
