@@ -20567,218 +20567,24 @@ func TestFrameAccountingReconcilesAcrossCompileObjects(t *testing.T) {
 	}
 }
 
+func readErrnoReturnFixture(t *testing.T, name string) string {
+	t.Helper()
+	ar, err := txtar.ParseFile(filepath.Join("testdata", "errno_returns.txtar"))
+	if err != nil {
+		t.Fatalf("parse testdata/errno_returns.txtar: %v", err)
+	}
+	for _, f := range ar.Files {
+		if f.Name == name {
+			return string(f.Data)
+		}
+	}
+	t.Fatalf("fixture %q not found in testdata/errno_returns.txtar", name)
+	return ""
+}
+
 func TestErrnoReturnPropagation(t *testing.T) {
 	btfSpec := writeSyntheticKsockBTF(t)
-	src := `package sample
-
-import (
-	"io"
-	"net"
-	"net/netip"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-func DialExplicitEINVAL(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return syscall.EINVAL
-	}
-	conn.Close()
-	return nil
-}
-
-func DialReturnErr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return err
-	}
-	conn.Close()
-	return nil
-}
-
-func DialReturnErrWithDefer(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	return nil
-}
-
-func DialLocalCopyAndJoin(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	var out error
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		out = err
-	} else {
-		conn.Close()
-		out = syscall.EAGAIN
-	}
-	return out
-}
-
-func ProbeReadUserReturnErr(_ *ruraq.Syscall) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func WriteReturnErr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return syscall.EIO
-	}
-	var buf [4]byte
-	_, werr := conn.Write(buf[:])
-	conn.Close()
-	if werr != nil {
-		return werr
-	}
-	return nil
-}
-
-func MixedSafeFirstThenEOF(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return err
-	}
-	conn.Close()
-	return io.EOF
-}
-
-func MixedSafeAndWritePhiA(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	var out error
-	if err != nil {
-		out = err
-	} else {
-		var buf [4]byte
-		_, werr := conn.Write(buf[:])
-		conn.Close()
-		out = werr
-	}
-	return out
-}
-
-func MixedSafeAndWritePhiB(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	var out error
-	if err == nil {
-		var buf [4]byte
-		_, werr := conn.Write(buf[:])
-		conn.Close()
-		out = werr
-	} else {
-		out = err
-	}
-	return out
-}
-
-func OutOfRangeErrno(_ *ruraq.Syscall) error {
-	return syscall.Errno(4096)
-}
-
-func EOFReturnErr(_ *ruraq.Syscall) error {
-	return io.EOF
-}
-
-func LeakedConnWithValidErr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return err
-	}
-	_ = conn
-	return nil
-}
-
-func TaskCommReturnErr(_ *ruraq.Syscall, task *ruraq.Task) error {
-	if task == nil {
-		return nil
-	}
-	_, err := task.Comm()
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func TaskReadUserSentinelErr(_ *ruraq.Syscall, task *ruraq.Task) error {
-	if task == nil {
-		return nil
-	}
-	var buf [8]byte
-	if err := task.ReadUser(buf[:], 0); err != nil {
-		return err
-	}
-	return nil
-}
-
-func EscapedLocalSlotErr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	var out error
-	p := &out
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		*p = err
-	} else {
-		conn.Close()
-	}
-	var escape *error
-	if invalid.IsValid() {
-		escape = p
-	}
-	if escape != nil {
-		return *escape
-	}
-	return out
-}
-
-func NonErrnoHookWithValidErr(_ *ruraq.XDP) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-//ruraq:section lsm/mmap_addr
-func LSMOverridePriorWithValidErr(_ uint64, prev int32) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return err
-	}
-	if prev != 0 {
-		return syscall.Errno(-prev)
-	}
-	return nil
-}
-
-//ruraq:section lsm/mmap_addr
-func LSMPreservePriorThenValidErr(_ uint64, prev int32) error {
-	if prev != 0 {
-		return syscall.Errno(-prev)
-	}
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-`
-	modDir := writeTempRuraqModule(t, map[string]string{"errno.go": src})
+	modDir := writeTempRuraqModule(t, map[string]string{"errno.go": readErrnoReturnFixture(t, "intra.go")})
 	srcPath := filepath.Join(modDir, "errno.go")
 
 	lsmRef := entryABIReference(t, &btf.Func{
@@ -20831,160 +20637,13 @@ func LSMPreservePriorThenValidErr(_ uint64, prev int32) error {
 		}
 	}
 
-	// Verify the analyzer path makes the exact same accept/reject decisions.
-	anSrc := `package sample
-
-import (
-	"io"
-	"net"
-	"net/netip"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-func DialExplicitEINVAL(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return syscall.EINVAL
-	}
-	conn.Close()
-	return nil
-}
-
-func DialReturnErr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return err
-	}
-	conn.Close()
-	return nil
-}
-
-func ProbeReadUserReturnErr(_ *ruraq.Syscall) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func WriteReturnErr(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return syscall.EIO
-	}
-	var buf [4]byte
-	_, werr := conn.Write(buf[:])
-	conn.Close()
-	if werr != nil {
-		return werr // want "result 1 of UDPConn.Write may contain io.ErrShortWrite"
-	}
-	return nil
-}
-
-func EOFReturnErr(_ *ruraq.Syscall) error {
-	return io.EOF // want "entry error must be nil or syscall.Errno"
-}
-`
-	anDir := writeTempRuraqModule(t, map[string]string{"errno.go": anSrc})
+	anDir := writeTempRuraqModule(t, map[string]string{"errno.go": readErrnoReturnFixture(t, "intra_analyzer.go")})
 	analysistest.Run(t, anDir, Analyzer, ".")
 }
 
 func TestErrnoReturnPropagationInterprocedural(t *testing.T) {
 	btfSpec := writeSyntheticKsockBTF(t)
-	src := `package sample
-
-import (
-	"io"
-	"net"
-	"net/netip"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-//go:noinline
-func forwardNoInline(err error) error {
-	return err
-}
-
-//go:noinline
-func twoLevelNoInline(err error) error {
-	return forwardNoInline(err)
-}
-
-//go:noinline
-func paramOrEINVALNoInline(err error) error {
-	if err != nil {
-		return err
-	}
-	return syscall.EINVAL
-}
-
-func readSwapped() (error, uint64) {
-	v, err := ruraq.ProbeReadUser[uint64](0)
-	return err, v
-}
-
-func DirectWrapperNoInline(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return forwardNoInline(err)
-	}
-	conn.Close()
-	return nil
-}
-
-func TwoLevelWrapperNoInline(_ *ruraq.Syscall) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return twoLevelNoInline(err)
-	}
-	return nil
-}
-
-func ParamOrEINVALWrapperNoInline(_ *ruraq.Syscall) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	return paramOrEINVALNoInline(err)
-}
-
-func ReorderedTupleWrapper(_ *ruraq.Syscall) error {
-	err, _ := readSwapped()
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func ForwardUnsafeEOFNoInline(_ *ruraq.Syscall) error {
-	return forwardNoInline(io.EOF)
-}
-
-func ForwardUnsafeWriteNoInline(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return syscall.EIO
-	}
-	var buf [4]byte
-	_, werr := conn.Write(buf[:])
-	conn.Close()
-	if werr != nil {
-		return forwardNoInline(werr)
-	}
-	return nil
-}
-
-func ParamOrEINVALWithEOFNoInline(_ *ruraq.Syscall) error {
-	return paramOrEINVALNoInline(io.EOF)
-}
-`
-	modDir := writeTempRuraqModule(t, map[string]string{"wrap.go": src})
+	modDir := writeTempRuraqModule(t, map[string]string{"wrap.go": readErrnoReturnFixture(t, "inter.go")})
 	srcPath := filepath.Join(modDir, "wrap.go")
 	opts := &Options{License: "GPL", KernelBTF: btfSpec}
 
@@ -21013,126 +20672,13 @@ func ParamOrEINVALWithEOFNoInline(_ *ruraq.Syscall) error {
 		}
 	}
 
-	// Verify Analyzer (which runs without inlining) makes identical decisions
-	// including call-site isolation when forward() is called with both safe and
-	// unsafe arguments in the same package.
-	anSrc := `package sample
-
-import (
-	"io"
-	"net"
-	"net/netip"
-	"syscall"
-
-	"ruraq.dev"
-)
-
-func forward(err error) error { return err }
-
-func twoLevel(err error) error { return forward(err) }
-
-func readSwapped() (error, uint64) {
-	v, err := ruraq.ProbeReadUser[uint64](0)
-	return err, v
-}
-
-func SafeForward(_ *ruraq.Syscall) error {
-	_, err := ruraq.ProbeReadUser[uint64](0)
-	if err != nil {
-		return twoLevel(err)
-	}
-	return nil
-}
-
-func SafeReordered(_ *ruraq.Syscall) error {
-	err, _ := readSwapped()
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func UnsafeForwardEOF(_ *ruraq.Syscall) error {
-	return forward(io.EOF) // want "entry error must be nil or syscall.Errno"
-}
-
-func UnsafeForwardWrite(_ *ruraq.Syscall) error {
-	var invalid netip.AddrPort
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
-	if err != nil {
-		return syscall.EIO
-	}
-	var buf [4]byte
-	_, werr := conn.Write(buf[:])
-	conn.Close()
-	if werr != nil {
-		return forward(werr) // want "result 1 of UDPConn.Write may contain io.ErrShortWrite"
-	}
-	return nil
-}
-`
-	anDir := writeTempRuraqModule(t, map[string]string{"wrap.go": anSrc})
+	anDir := writeTempRuraqModule(t, map[string]string{"wrap.go": readErrnoReturnFixture(t, "inter_analyzer.go")})
 	analysistest.Run(t, anDir, Analyzer, ".")
 }
 
 func TestErrnoReturnPropagationVMHarness(t *testing.T) {
 	btfSpec := writeSyntheticKsockBTF(t)
-	src := `package sample
-
-import (
-	"net"
-	"net/netip"
-	"sync/atomic"
-
-	"ruraq.dev"
-)
-
-type Destination struct {
-	IP   [4]byte
-	Port uint16
-}
-
-type Slot struct {
-	Conn atomic.Pointer[net.UDPConn]
-}
-
-var (
-	Dst    [1]Destination
-	Socket [1]Slot
-)
-
-//go:noinline
-func forwardErr(err error) error {
-	return err
-}
-
-func Setup(_ *ruraq.Syscall) error {
-	dst := Dst[0]
-	addr := netip.AddrPortFrom(netip.AddrFrom4(dst.IP), dst.Port)
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return err
-	}
-	if old := Socket[0].Conn.Swap(conn); old != nil {
-		old.Close()
-	}
-	return nil
-}
-
-func SetupWrapped(_ *ruraq.Syscall) error {
-	dst := Dst[0]
-	addr := netip.AddrPortFrom(netip.AddrFrom4(dst.IP), dst.Port)
-	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))
-	if err != nil {
-		return forwardErr(err)
-	}
-	if old := Socket[0].Conn.Swap(conn); old != nil {
-		old.Close()
-	}
-	return nil
-}
-`
-	modDir := writeTempRuraqModule(t, map[string]string{"setup.go": src})
+	modDir := writeTempRuraqModule(t, map[string]string{"setup.go": readErrnoReturnFixture(t, "vm_setup.go")})
 	srcPath := filepath.Join(modDir, "setup.go")
 	opts := &Options{License: "GPL", KernelBTF: btfSpec}
 
