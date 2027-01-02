@@ -124,6 +124,19 @@ func TestResolveErrorResultContract(t *testing.T) {
 			wantOut: ErrorOutcomeNil | ErrorOutcomeBoundedErrno | ErrorOutcomeSentinel, wantSent: "io.ErrShortWrite",
 		},
 		{
+			name: "PromotedNetConnWriteHasShortWriteSentinel",
+			ext: &ExternalFunc{
+				PkgPath: "net", Name: "Write",
+				Signature: types.NewSignatureType(param(types.NewPointer(types.NewNamed(
+					types.NewTypeName(token.NoPos, netPkg, "conn", nil), types.NewStruct(nil, nil), nil,
+				))), nil, nil,
+					tuple(types.NewSlice(types.Typ[types.Byte])),
+					tuple(types.Typ[types.Int], errType), false),
+			},
+			wantOK: true, wantCnt: 2, wantIdx: 1,
+			wantOut: ErrorOutcomeNil | ErrorOutcomeBoundedErrno | ErrorOutcomeSentinel, wantSent: "io.ErrShortWrite",
+		},
+		{
 			name: "BinaryParametersReadAtHasEOFSentinel",
 			ext: &ExternalFunc{
 				PkgPath: pkgPath, Name: "ReadAt",

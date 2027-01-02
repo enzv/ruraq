@@ -20567,7 +20567,7 @@ func TestFrameAccountingReconcilesAcrossCompileObjects(t *testing.T) {
 	}
 }
 
-func TestErrnoReturnPropagationCharacterization(t *testing.T) {
+func TestErrnoReturnPropagation(t *testing.T) {
 	btfSpec := writeSyntheticKsockBTF(t)
 	src := `package sample
 
@@ -20600,6 +20600,29 @@ func DialReturnErr(_ *ruraq.Syscall) error {
 	return nil
 }
 
+func DialReturnErrWithDefer(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return nil
+}
+
+func DialLocalCopyAndJoin(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	var out error
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		out = err
+	} else {
+		conn.Close()
+		out = syscall.EAGAIN
+	}
+	return out
+}
+
 func ProbeReadUserReturnErr(_ *ruraq.Syscall) error {
 	_, err := ruraq.ProbeReadUser[uint64](0)
 	if err != nil {
@@ -20623,25 +20646,192 @@ func WriteReturnErr(_ *ruraq.Syscall) error {
 	return nil
 }
 
+func MixedSafeFirstThenEOF(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return err
+	}
+	conn.Close()
+	return io.EOF
+}
+
+func MixedSafeAndWritePhiA(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	var out error
+	if err != nil {
+		out = err
+	} else {
+		var buf [4]byte
+		_, werr := conn.Write(buf[:])
+		conn.Close()
+		out = werr
+	}
+	return out
+}
+
+func MixedSafeAndWritePhiB(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	var out error
+	if err == nil {
+		var buf [4]byte
+		_, werr := conn.Write(buf[:])
+		conn.Close()
+		out = werr
+	} else {
+		out = err
+	}
+	return out
+}
+
+func OutOfRangeErrno(_ *ruraq.Syscall) error {
+	return syscall.Errno(4096)
+}
+
 func EOFReturnErr(_ *ruraq.Syscall) error {
 	return io.EOF
+}
+
+func LeakedConnWithValidErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return err
+	}
+	_ = conn
+	return nil
+}
+
+func TaskCommReturnErr(_ *ruraq.Syscall, task *ruraq.Task) error {
+	if task == nil {
+		return nil
+	}
+	_, err := task.Comm()
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func TaskReadUserSentinelErr(_ *ruraq.Syscall, task *ruraq.Task) error {
+	if task == nil {
+		return nil
+	}
+	var buf [8]byte
+	if err := task.ReadUser(buf[:], 0); err != nil {
+		return err
+	}
+	return nil
+}
+
+func EscapedLocalSlotErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	var out error
+	p := &out
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		*p = err
+	} else {
+		conn.Close()
+	}
+	var escape *error
+	if invalid.IsValid() {
+		escape = p
+	}
+	if escape != nil {
+		return *escape
+	}
+	return out
+}
+
+func NonErrnoHookWithValidErr(_ *ruraq.XDP) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+//ruraq:section lsm/mmap_addr
+func LSMOverridePriorWithValidErr(_ uint64, prev int32) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return err
+	}
+	if prev != 0 {
+		return syscall.Errno(-prev)
+	}
+	return nil
+}
+
+//ruraq:section lsm/mmap_addr
+func LSMPreservePriorThenValidErr(_ uint64, prev int32) error {
+	if prev != 0 {
+		return syscall.Errno(-prev)
+	}
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return err
+	}
+	return nil
 }
 `
 	modDir := writeTempRuraqModule(t, map[string]string{"errno.go": src})
 	srcPath := filepath.Join(modDir, "errno.go")
 
+	lsmRef := entryABIReference(t, &btf.Func{
+		Name: "bpf_lsm_mmap_addr", Linkage: btf.GlobalFunc,
+		Type: &btf.FuncProto{
+			Params: []btf.FuncParam{{Name: "addr", Type: &btf.Int{Name: "unsigned long", Size: 8, Encoding: btf.Unsigned}}},
+			Return: &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+		},
+	})
 	opts := &Options{License: "GPL", KernelBTF: btfSpec}
-	if _, err := newCompiler().CompileObject(srcPath, "DialExplicitEINVAL", ebpf.Syscall, opts); err != nil {
-		t.Fatalf("DialExplicitEINVAL baseline failed: %v", err)
+	lsmOpts := &Options{License: "GPL", KernelBTF: lsmRef, Section: "lsm/mmap_addr"}
+	for _, name := range []string{
+		"DialExplicitEINVAL",
+		"DialReturnErr",
+		"DialReturnErrWithDefer",
+		"DialLocalCopyAndJoin",
+		"ProbeReadUserReturnErr",
+		"TaskCommReturnErr",
+	} {
+		if _, err := newCompiler().CompileObject(srcPath, name, ebpf.Syscall, opts); err != nil {
+			t.Fatalf("%s compile failed: %v", name, err)
+		}
 	}
-	for _, name := range []string{"DialReturnErr", "ProbeReadUserReturnErr", "WriteReturnErr", "EOFReturnErr"} {
-		_, err := newCompiler().CompileObject(srcPath, name, ebpf.Syscall, opts)
-		if err == nil || !strings.Contains(err.Error(), "entry error must be nil or syscall.Errno") {
-			t.Fatalf("%s baseline err = %v, want entry error rejection", name, err)
+	if _, err := newCompiler().CompileObject(srcPath, "LSMPreservePriorThenValidErr", ebpf.LSM, lsmOpts); err != nil {
+		t.Fatalf("LSMPreservePriorThenValidErr compile failed: %v", err)
+	}
+
+	negCases := []struct {
+		name     string
+		progType ebpf.ProgramType
+		opts     *Options
+		want     string
+	}{
+		{"WriteReturnErr", ebpf.Syscall, opts, "UDPConn.Write may contain io.ErrShortWrite"},
+		{"TaskReadUserSentinelErr", ebpf.Syscall, opts, "Task.ReadUser may contain unavailable"},
+		{"MixedSafeFirstThenEOF", ebpf.Syscall, opts, "entry error must be nil or syscall.Errno"},
+		{"MixedSafeAndWritePhiA", ebpf.Syscall, opts, "UDPConn.Write may contain io.ErrShortWrite"},
+		{"MixedSafeAndWritePhiB", ebpf.Syscall, opts, "UDPConn.Write may contain io.ErrShortWrite"},
+		{"OutOfRangeErrno", ebpf.Syscall, opts, "outside the proven range 0..4095"},
+		{"EOFReturnErr", ebpf.Syscall, opts, "entry error must be nil or syscall.Errno"},
+		{"EscapedLocalSlotErr", ebpf.Syscall, opts, "entry error must be nil or syscall.Errno"},
+		{"LeakedConnWithValidErr", ebpf.Syscall, opts, "release"},
+		{"NonErrnoHookWithValidErr", ebpf.XDP, opts, "XDP entry must be"},
+		{"LSMOverridePriorWithValidErr", ebpf.LSM, lsmOpts, "previous decision"},
+	}
+	for _, tc := range negCases {
+		_, err := newCompiler().CompileObject(srcPath, tc.name, tc.progType, tc.opts)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s compile err = %v, want substring %q", tc.name, err, tc.want)
 		}
 	}
 
-	// Verify the analyzer path independently rejects all four baseline entries.
+	// Verify the analyzer path makes the exact same accept/reject decisions.
 	anSrc := `package sample
 
 import (
@@ -20667,7 +20857,7 @@ func DialReturnErr(_ *ruraq.Syscall) error {
 	var invalid netip.AddrPort
 	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
 	if err != nil {
-		return err // want "entry error must be nil or syscall.Errno"
+		return err
 	}
 	conn.Close()
 	return nil
@@ -20676,7 +20866,7 @@ func DialReturnErr(_ *ruraq.Syscall) error {
 func ProbeReadUserReturnErr(_ *ruraq.Syscall) error {
 	_, err := ruraq.ProbeReadUser[uint64](0)
 	if err != nil {
-		return err // want "entry error must be nil or syscall.Errno"
+		return err
 	}
 	return nil
 }
@@ -20691,7 +20881,7 @@ func WriteReturnErr(_ *ruraq.Syscall) error {
 	_, werr := conn.Write(buf[:])
 	conn.Close()
 	if werr != nil {
-		return werr // want "entry error must be nil or syscall.Errno"
+		return werr // want "result 1 of UDPConn.Write may contain io.ErrShortWrite"
 	}
 	return nil
 }

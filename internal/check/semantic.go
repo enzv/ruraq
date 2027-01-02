@@ -3604,75 +3604,6 @@ func preservesDecisionIR(function *FunctionIR, result, previous ValueID) bool {
 		negated.Def.Token == token.SUB && len(negated.Def.Args) == 1 && negated.Def.Args[0] == previous
 }
 
-func semanticErrnoResultIR(function *FunctionIR, id ValueID, seen map[ValueID]bool) bool {
-	if function == nil || id == NoValue {
-		return false
-	}
-	if seen[id] {
-		return true
-	}
-	seen[id] = true
-	value := function.Value(id)
-	if value == nil {
-		return false
-	}
-	if value.Kind == ValConst {
-		return value.Const == nil
-	}
-	if value.Def == nil {
-		return false
-	}
-	switch value.Def.Operation {
-	case IROpMakeInterface:
-		if len(value.Def.Args) != 1 {
-			return false
-		}
-		concrete := function.Value(value.Def.Args[0])
-		if concrete == nil || !isSyscallErrnoType(concrete.Type) {
-			return false
-		}
-		if concrete.Kind == ValConst {
-			number, ok := constant.Uint64Val(concrete.Const)
-			return ok && number <= 4095
-		}
-		return true
-	case IROpUnOp:
-		if value.Def.Token != token.MUL || len(value.Def.Args) != 1 {
-			return false
-		}
-		slot := function.Value(value.Def.Args[0])
-		if slot == nil || slot.Def == nil || slot.Def.Operation != IROpAlloc || slot.Def.Heap {
-			return false
-		}
-		for _, use := range slot.Users {
-			switch use.Operation {
-			case IROpStore:
-				if len(use.Args) != 2 || use.Args[0] != slot.ID || !semanticErrnoResultIR(function, use.Args[1], seen) {
-					return false
-				}
-			case IROpUnOp:
-				if use.Token != token.MUL {
-					return false
-				}
-			default:
-				return false
-			}
-		}
-		return true
-	case IROpPhi:
-		if len(value.Def.PhiEdges) == 0 {
-			return false
-		}
-		for _, edge := range value.Def.PhiEdges {
-			if !semanticErrnoResultIR(function, edge.Value, seen) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
 func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, blocks []*BlockIR, packagePath string, fset *token.FileSet, contract programContract, analysis *functionAnalysis) error {
 	if function == nil || returned == nil || returned.Operation != IROpReturn {
 		return nil
@@ -3695,8 +3626,10 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 	if result == nil {
 		return semanticError(fset, position, rejectProof, "entry return value is missing from semantic IR")
 	}
-	if contract.ReturnsErrno && !semanticErrnoResultIR(function, returned.Args[0], make(map[ValueID]bool)) {
-		return semanticError(fset, position, rejectTarget, "entry error must be nil or syscall.Errno in the Linux errno range")
+	if contract.ReturnsErrno {
+		if msg := validateEntryErrnoReturnIR(function, returned.Args[0], packagePath, analysis); msg != "" {
+			return semanticError(fset, position, rejectTarget, msg)
+		}
 	}
 	if len(returned.Args) == 1 && isBool(result.Type) {
 		return nil

@@ -313,12 +313,8 @@ func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, 
 		}
 	case IROpReturn:
 		if isEntry && c.ReturnsErrno && len(inst.Args) == 1 {
-			id := inst.Args[0]
-			for d := defOf(fn, id); d != nil && (d.Operation == IROpConvert || d.Operation == IROpChangeType) && len(d.Args) == 1; d = defOf(fn, id) {
-				id = d.Args[0]
-			}
-			if !semanticErrnoResultIR(fn, id, map[ValueID]bool{}) {
-				errf("entry error must be nil or syscall.Errno")
+			if msg := validateEntryErrnoReturnIR(fn, inst.Args[0], path, flow); msg != "" {
+				errf("%s", msg)
 			}
 		}
 	case IROpSend:

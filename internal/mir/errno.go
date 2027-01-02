@@ -56,10 +56,17 @@ func ResolveErrorResultContract(fn *ExternalFunc, pkgPath string) (ErrorResultCo
 		return ErrorResultContract{}, false
 	}
 	name := baseSymbolName(fn.Name)
+	pkg := fn.PkgPath
+	if pkg == "" && fn.Origin != nil {
+		pkg = fn.Origin.PkgPath
+		if name == "" {
+			name = baseSymbolName(fn.Origin.Name)
+		}
+	}
 	recv := sig.Recv()
 
 	// net package operations.
-	if fn.PkgPath == "net" {
+	if pkg == "net" {
 		if recv == nil {
 			if name == "DialUDP" && sig.Params().Len() == 3 && results.Len() == 2 &&
 				isStringBasic(sig.Params().At(0).Type()) &&
@@ -74,7 +81,7 @@ func ResolveErrorResultContract(fn *ExternalFunc, pkgPath string) (ErrorResultCo
 			}
 			return ErrorResultContract{}, false
 		}
-		if isNamedPtr(recv.Type(), "net", "UDPConn") {
+		if isNamedPtr(recv.Type(), "net", "UDPConn") || isNamedPtr(recv.Type(), "net", "conn") {
 			switch name {
 			case "Write":
 				if sig.Params().Len() == 1 && results.Len() == 2 && isUniverseError(results.At(1).Type()) {
@@ -101,7 +108,7 @@ func ResolveErrorResultContract(fn *ExternalFunc, pkgPath string) (ErrorResultCo
 		return ErrorResultContract{}, false
 	}
 
-	if pkgPath == "" || fn.PkgPath != pkgPath {
+	if pkgPath == "" || pkg != pkgPath {
 		return ErrorResultContract{}, false
 	}
 

@@ -2133,3 +2133,215 @@ func TestRefineFunctionIRSingleBlockGVN(t *testing.T) {
 		t.Fatalf("expected 2 adds (sum1 + out) and 2 preserved quos, got adds=%d quos=%d", adds, quos)
 	}
 }
+
+func TestValidateEntryErrnoReturnWorklist(t *testing.T) {
+	errType := types.Universe.Lookup("error").Type()
+	netPkg := types.NewPackage("net", "net")
+	udpConn := types.NewNamed(types.NewTypeName(token.NoPos, netPkg, "UDPConn", nil), types.NewStruct(nil, nil), nil)
+	udpAddr := types.NewNamed(types.NewTypeName(token.NoPos, netPkg, "UDPAddr", nil), types.NewStruct(nil, nil), nil)
+	dialSig := types.NewSignatureType(nil, nil, nil,
+		types.NewTuple(
+			types.NewVar(token.NoPos, nil, "network", types.Typ[types.String]),
+			types.NewVar(token.NoPos, nil, "laddr", types.NewPointer(udpAddr)),
+			types.NewVar(token.NoPos, nil, "raddr", types.NewPointer(udpAddr)),
+		),
+		types.NewTuple(
+			types.NewVar(token.NoPos, nil, "", types.NewPointer(udpConn)),
+			types.NewVar(token.NoPos, nil, "", errType),
+		),
+		false,
+	)
+	dialExt := &mir.ExternalFunc{PkgPath: "net", Name: "DialUDP", Signature: dialSig}
+
+	writeSig := types.NewSignatureType(
+		types.NewVar(token.NoPos, nil, "c", types.NewPointer(udpConn)), nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, nil, "b", types.NewSlice(types.Typ[types.Byte]))),
+		types.NewTuple(
+			types.NewVar(token.NoPos, nil, "", types.Typ[types.Int]),
+			types.NewVar(token.NoPos, nil, "", errType),
+		),
+		false,
+	)
+	writeExt := &mir.ExternalFunc{PkgPath: "net", Name: "Write", Signature: writeSig}
+
+	ruraqPkg := types.NewPackage("ruraq.dev", "ruraq")
+	xdpType := types.NewNamed(types.NewTypeName(token.NoPos, ruraqPkg, "XDP", nil), types.NewStruct(nil, nil), nil)
+	adjustSig := types.NewSignatureType(
+		types.NewVar(token.NoPos, nil, "x", types.NewPointer(xdpType)), nil, nil,
+		types.NewTuple(types.NewVar(token.NoPos, nil, "delta", types.Typ[types.Int32])),
+		types.NewTuple(types.NewVar(token.NoPos, nil, "", errType)),
+		false,
+	)
+	adjustExt := &mir.ExternalFunc{PkgPath: "ruraq.dev", Name: "AdjustHead", Signature: adjustSig}
+
+	syscallPkg := types.NewPackage("syscall", "syscall")
+	errnoType := types.NewNamed(types.NewTypeName(token.NoPos, syscallPkg, "Errno", nil), types.Typ[types.Uintptr], nil)
+
+	newFn := func() (*mir.Func, *mir.Block) {
+		fn := &mir.Func{Values: []*mir.Value{nil}}
+		blk := &mir.Block{Index: 0, Function: fn}
+		fn.Blocks = []*mir.Block{blk}
+		return fn, blk
+	}
+	addVal := func(fn *mir.Func, kind mir.ValueKind, typ types.Type, inst *mir.Inst) mir.ValueID {
+		id := mir.ValueID(len(fn.Values))
+		v := &mir.Value{ID: id, Kind: kind, Type: typ, Function: fn, Def: inst}
+		if inst != nil {
+			inst.ID = id
+			inst.Type = typ
+			if inst.Block != nil {
+				inst.Block.Instructions = append(inst.Block.Instructions, inst)
+			}
+		}
+		fn.Values = append(fn.Values, v)
+		return id
+	}
+
+	t.Run("SeededLoopCarryingSafeError", func(t *testing.T) {
+		fn, entry := newFn()
+		loop := &mir.Block{Index: 1, Function: fn}
+		entry.Successors = []*mir.Block{loop}
+		loop.Predecessors = []*mir.Block{entry, loop}
+		loop.Successors = []*mir.Block{loop}
+		fn.Blocks = append(fn.Blocks, loop)
+
+		callID := addVal(fn, mir.ValInstr, dialSig.Results(), &mir.Inst{
+			Operation: mir.OpCall, Block: entry, Call: &mir.CallCommon{StaticExt: dialExt},
+		})
+		extID := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpExtract, FieldIdx: 1, Args: []mir.ValueID{callID}, Block: entry,
+		})
+		phiInst := &mir.Inst{Operation: mir.OpPhi, Block: loop}
+		phiID := addVal(fn, mir.ValInstr, errType, phiInst)
+		phiInst.PhiEdges = []mir.PhiEdge{{Pred: entry, Value: extID}, {Pred: loop, Value: phiID}}
+		if msg := validateEntryErrnoReturnIR(fn, phiID, "ruraq.dev", nil); msg != "" {
+			t.Fatalf("seeded loop rejected: %s", msg)
+		}
+	})
+
+	t.Run("UnseededReachableCycleRejected", func(t *testing.T) {
+		fn, entry := newFn()
+		loop := &mir.Block{Index: 1, Function: fn}
+		entry.Successors = []*mir.Block{loop}
+		loop.Predecessors = []*mir.Block{loop}
+		loop.Successors = []*mir.Block{loop}
+		fn.Blocks = append(fn.Blocks, loop)
+
+		phiInst := &mir.Inst{Operation: mir.OpPhi, Block: loop}
+		phiID := addVal(fn, mir.ValInstr, errType, phiInst)
+		phiInst.PhiEdges = []mir.PhiEdge{{Pred: loop, Value: phiID}}
+		if msg := validateEntryErrnoReturnIR(fn, phiID, "ruraq.dev", nil); !strings.Contains(msg, "unproven cycle") {
+			t.Fatalf("unseeded cycle msg = %q, want unproven cycle", msg)
+		}
+	})
+
+	t.Run("UnseededCycleJoinedWithSafeSeedRejected", func(t *testing.T) {
+		fn, entry := newFn()
+		loop := &mir.Block{Index: 1, Function: fn}
+		entry.Successors = []*mir.Block{loop}
+		loop.Predecessors = []*mir.Block{entry, loop}
+		loop.Successors = []*mir.Block{loop}
+		fn.Blocks = append(fn.Blocks, loop)
+
+		callID := addVal(fn, mir.ValInstr, dialSig.Results(), &mir.Inst{
+			Operation: mir.OpCall, Block: entry, Call: &mir.CallCommon{StaticExt: dialExt},
+		})
+		extID := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpExtract, FieldIdx: 1, Args: []mir.ValueID{callID}, Block: entry,
+		})
+		cycInst := &mir.Inst{Operation: mir.OpPhi, Block: loop}
+		cycID := addVal(fn, mir.ValInstr, errType, cycInst)
+		cycInst.PhiEdges = []mir.PhiEdge{{Pred: loop, Value: cycID}}
+
+		joinInst := &mir.Inst{Operation: mir.OpPhi, Block: loop}
+		joinID := addVal(fn, mir.ValInstr, errType, joinInst)
+		joinInst.PhiEdges = []mir.PhiEdge{{Pred: entry, Value: extID}, {Pred: loop, Value: cycID}}
+		if msg := validateEntryErrnoReturnIR(fn, joinID, "ruraq.dev", nil); !strings.Contains(msg, "unproven cycle") {
+			t.Fatalf("cycle+safe join msg = %q, want unproven cycle", msg)
+		}
+	})
+
+	t.Run("UnsafeBackedgeRejected", func(t *testing.T) {
+		fn, entry := newFn()
+		loop := &mir.Block{Index: 1, Function: fn}
+		entry.Successors = []*mir.Block{loop}
+		loop.Predecessors = []*mir.Block{entry, loop}
+		loop.Successors = []*mir.Block{loop}
+		fn.Blocks = append(fn.Blocks, loop)
+
+		dialID := addVal(fn, mir.ValInstr, dialSig.Results(), &mir.Inst{
+			Operation: mir.OpCall, Block: entry, Call: &mir.CallCommon{StaticExt: dialExt},
+		})
+		dialErr := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpExtract, FieldIdx: 1, Args: []mir.ValueID{dialID}, Block: entry,
+		})
+		writeID := addVal(fn, mir.ValInstr, writeSig.Results(), &mir.Inst{
+			Operation: mir.OpCall, Block: loop, Call: &mir.CallCommon{StaticExt: writeExt},
+		})
+		writeErr := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpExtract, FieldIdx: 1, Args: []mir.ValueID{writeID}, Block: loop,
+		})
+		phiInst := &mir.Inst{Operation: mir.OpPhi, Block: loop}
+		phiID := addVal(fn, mir.ValInstr, errType, phiInst)
+		phiInst.PhiEdges = []mir.PhiEdge{{Pred: entry, Value: dialErr}, {Pred: loop, Value: writeErr}}
+		if msg := validateEntryErrnoReturnIR(fn, phiID, "ruraq.dev", nil); !strings.Contains(msg, "io.ErrShortWrite") {
+			t.Fatalf("unsafe backedge msg = %q, want io.ErrShortWrite", msg)
+		}
+	})
+
+	t.Run("WrongTupleIndexRejected", func(t *testing.T) {
+		fn, entry := newFn()
+		dialID := addVal(fn, mir.ValInstr, dialSig.Results(), &mir.Inst{
+			Operation: mir.OpCall, Block: entry, Call: &mir.CallCommon{StaticExt: dialExt},
+		})
+		// Deliberately extract index 0 even if typed as error.
+		wrongIdx := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpExtract, FieldIdx: 0, Args: []mir.ValueID{dialID}, Block: entry,
+		})
+		if msg := validateEntryErrnoReturnIR(fn, wrongIdx, "ruraq.dev", nil); msg == "" {
+			t.Fatalf("wrong tuple index 0 was unexpectedly accepted")
+		}
+	})
+
+	t.Run("ScalarResultZeroProducerAccepted", func(t *testing.T) {
+		fn, entry := newFn()
+		callID := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpCall, Block: entry, Call: &mir.CallCommon{StaticExt: adjustExt},
+		})
+		if msg := validateEntryErrnoReturnIR(fn, callID, "ruraq.dev", nil); msg != "" {
+			t.Fatalf("XDP.AdjustHead scalar result 0 rejected: %s", msg)
+		}
+	})
+
+	t.Run("LegacyDynamicErrnoDirectAcceptedButMixedJoinRejected", func(t *testing.T) {
+		fn, entry := newFn()
+		b1 := &mir.Block{Index: 1, Function: fn}
+		b2 := &mir.Block{Index: 2, Function: fn}
+		entry.Successors = []*mir.Block{b1, b2}
+		b1.Predecessors = []*mir.Block{entry}
+		b2.Predecessors = []*mir.Block{entry, b1}
+		fn.Blocks = append(fn.Blocks, b1, b2)
+
+		pID := addVal(fn, mir.ValParam, errnoType, nil)
+		fn.Params = []mir.ValueID{pID}
+		boxedDyn := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpMakeInterface, Args: []mir.ValueID{pID}, Block: entry,
+		})
+		if msg := validateEntryErrnoReturnIR(fn, boxedDyn, "ruraq.dev", nil); msg != "" {
+			t.Fatalf("legacy direct dynamic syscall.Errno rejected: %s", msg)
+		}
+
+		dialID := addVal(fn, mir.ValInstr, dialSig.Results(), &mir.Inst{
+			Operation: mir.OpCall, Block: b1, Call: &mir.CallCommon{StaticExt: dialExt},
+		})
+		dialErr := addVal(fn, mir.ValInstr, errType, &mir.Inst{
+			Operation: mir.OpExtract, FieldIdx: 1, Args: []mir.ValueID{dialID}, Block: b1,
+		})
+		joinInst := &mir.Inst{Operation: mir.OpPhi, Block: b2}
+		joinID := addVal(fn, mir.ValInstr, errType, joinInst)
+		joinInst.PhiEdges = []mir.PhiEdge{{Pred: entry, Value: boxedDyn}, {Pred: b1, Value: dialErr}}
+		if msg := validateEntryErrnoReturnIR(fn, joinID, "ruraq.dev", nil); !strings.Contains(msg, "outside the proven range 0..4095") {
+			t.Fatalf("mixed dynamic errno + dial join msg = %q, want range rejection", msg)
+		}
+	})
+}
