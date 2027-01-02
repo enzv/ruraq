@@ -11233,6 +11233,7 @@ func TestKsockSetupReturnErr(t *testing.T) {
 }
 
 func TestProbeReadUserNullReturnErr(t *testing.T) {
+	testenv.SetSubject(t, testenv.SubjectError)
 	requireKernelObjectIntegration(t)
 	for _, name := range []string{"ProbeReadUserNullReturnErr", "ProbeReadUserWrappedReturnErr"} {
 		t.Run(name, func(t *testing.T) {
