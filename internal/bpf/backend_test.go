@@ -1328,3 +1328,128 @@ func TestLowerPhiParallelCopiesCyclesAndMix(t *testing.T) {
 		}
 	})
 }
+
+func TestEmitErrnoFromSignedR0CheckedRangeAndEntryConversion(t *testing.T) {
+	cases := []struct {
+		name      string
+		inR0      int64
+		wantTag   uint64
+		wantEntry int32
+	}{
+		{"EPERM", -1, bpfErrorTagErrno | 1, -1},
+		{"EIO", -5, bpfErrorTagErrno | 5, -5},
+		{"EINVAL", -22, bpfErrorTagErrno | 22, -22},
+		{"MaxErrno4095", -4095, bpfErrorTagErrno | 4095, -4095},
+		{"OutOfRangeNeg4096", -4096, bpfErrorTagErrno | uint64(linuxErrnoEIO), -int32(linuxErrnoEIO)},
+		{"MinInt32", -2147483648, bpfErrorTagErrno | uint64(linuxErrnoEIO), -int32(linuxErrnoEIO)},
+		{"UnexpectedZeroOnFailPath", 0, bpfErrorTagErrno | uint64(linuxErrnoEIO), -int32(linuxErrnoEIO)},
+		{"UnexpectedPositive", 17, bpfErrorTagErrno | uint64(linuxErrnoEIO), -int32(linuxErrnoEIO)},
+		{"UnexpectedPositive4096", 4096, bpfErrorTagErrno | uint64(linuxErrnoEIO), -int32(linuxErrnoEIO)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &backend{emitter: emitter{symbolAliases: make(map[string]string)}}
+			b.emitErrnoFromSignedR0(asm.R1, "test")
+			b.emit(asm.Mov.Reg(asm.R0, asm.R1), asm.Return())
+			var st isa.VMState
+			st.Regs[asm.R0] = uint64(tc.inR0)
+			if err := isa.Interpret(b.code, &st, 64); err != nil {
+				t.Fatalf("Interpret failed: %v\n%s", err, b.code)
+			}
+			if st.Regs[asm.R0] != tc.wantTag {
+				t.Fatalf("tagged errno = %#x, want %#x", st.Regs[asm.R0], tc.wantTag)
+			}
+
+			// Verify entry conversion (both syscall Mov32+Neg and LSM And 0xfff+Sub)
+			// produces the exact signed negative status.
+			sysProg := append(append(asm.Instructions(nil), b.code[:len(b.code)-1]...),
+				asm.Mov.Reg32(asm.R0, asm.R0),
+				asm.Neg.Imm(asm.R0, 0),
+				asm.Return(),
+			)
+			var stSys isa.VMState
+			stSys.Regs[asm.R0] = uint64(tc.inR0)
+			if err := isa.Interpret(sysProg, &stSys, 64); err != nil {
+				t.Fatalf("syscall entry Interpret failed: %v", err)
+			}
+			if int32(stSys.Regs[asm.R0]) != tc.wantEntry {
+				t.Fatalf("syscall entry status = %d, want %d", int32(stSys.Regs[asm.R0]), tc.wantEntry)
+			}
+
+			lsmProg := append(append(asm.Instructions(nil), b.code[:len(b.code)-1]...),
+				asm.Mov.Reg(asm.R1, asm.R0),
+				asm.And.Imm(asm.R1, 0xfff),
+				asm.Mov.Imm(asm.R0, 0),
+				asm.Sub.Reg(asm.R0, asm.R1),
+				asm.Return(),
+			)
+			var stLSM isa.VMState
+			stLSM.Regs[asm.R0] = uint64(tc.inR0)
+			if err := isa.Interpret(lsmProg, &stLSM, 64); err != nil {
+				t.Fatalf("LSM entry Interpret failed: %v", err)
+			}
+			if int32(stLSM.Regs[asm.R0]) != tc.wantEntry {
+				t.Fatalf("LSM entry status = %d, want %d", int32(stLSM.Regs[asm.R0]), tc.wantEntry)
+			}
+		})
+	}
+
+	// Verify storeHelperErrorIR keeps success 0 as nil (0) while converting
+	// negative/out-of-range failures to bounded tagged errnos.
+	t.Run("StoreHelperErrorSuccessZeroStaysNil", func(t *testing.T) {
+		errType := types.Universe.Lookup("error").Type()
+		fn := &FunctionIR{Values: []*ValueIR{nil, {ID: 1, Kind: ValInstr, Type: errType}}}
+		call := &InstructionIR{ID: 1, Operation: IROpCall, Type: errType}
+		b := &backend{
+			emitter:     emitter{symbolAliases: make(map[string]string)},
+			irFunction:  fn,
+			registersIR: map[ValueID]asm.Register{1: asm.R6},
+		}
+		if err := b.storeHelperErrorIR(call); err != nil {
+			t.Fatal(err)
+		}
+		b.emit(asm.Mov.Reg(asm.R0, asm.R6), asm.Return())
+		if err := b.resolveSymbolAliases(); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			in   int64
+			want uint64
+		}{
+			{0, 0},
+			{-14, bpfErrorTagErrno | 14},
+			{-4096, bpfErrorTagErrno | uint64(linuxErrnoEIO)},
+			{-2147483648, bpfErrorTagErrno | uint64(linuxErrnoEIO)},
+		} {
+			var st isa.VMState
+			st.Regs[asm.R0] = uint64(tc.in)
+			if err := isa.Interpret(b.code, &st, 64); err != nil {
+				t.Fatalf("storeHelperErrorIR(%#x) failed: %v", tc.in, err)
+			}
+			if st.Regs[asm.R0] != tc.want {
+				t.Fatalf("storeHelperErrorIR(%#x) = %#x, want %#x", tc.in, st.Regs[asm.R0], tc.want)
+			}
+		}
+	})
+
+	// Boxed syscall.Errno(0) compares unequal to nil (0) internally yet converts
+	// to status 0 at the entry boundary.
+	t.Run("BoxedZeroPreservesNonNilComparisonAndZeroBoundary", func(t *testing.T) {
+		prog := asm.Instructions{
+			asm.LoadImm(asm.R6, int64(bpfErrorTagErrno), asm.DWord),
+			asm.JEq.Imm(asm.R6, 0, "was_nil"),
+			asm.Mov.Reg32(asm.R0, asm.R6),
+			asm.Neg.Imm(asm.R0, 0),
+			asm.Return(),
+			asm.Mov.Imm(asm.R0, -99).WithSymbol("was_nil"),
+			asm.Return(),
+		}
+		var st isa.VMState
+		if err := isa.Interpret(prog, &st, 32); err != nil {
+			t.Fatal(err)
+		}
+		if int32(st.Regs[asm.R0]) != 0 {
+			t.Fatalf("boxed Errno(0) entry status = %d, want 0 (and non-nil branch taken)", int32(st.Regs[asm.R0]))
+		}
+	})
+}

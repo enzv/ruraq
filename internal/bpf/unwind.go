@@ -1414,23 +1414,25 @@ func (b *backend) correlatedErrorBranchPointerIR(errValue ValueID) (ValueID, boo
 }
 
 func (b *backend) emitErrnoFromSignedR0(dst asm.Register, prefix string) {
-	negLabel := b.newLabel(prefix + "_neg")
+	eioLabel := b.newLabel(prefix + "_eio")
 	doneLabel := b.newLabel(prefix + "_done")
-	// Sign-extend 32-bit int32 in R0 to 64-bit.
+	// Sign-extend 32-bit int32 in R0 to 64-bit. Valid Linux failure statuses
+	// lie strictly in [-4095, -1]; any non-negative or out-of-range value
+	// (including -4096 and math.MinInt32) falls back defensively to syscall.EIO.
 	b.emit(
 		asm.LSh.Imm(asm.R0, 32),
 		asm.ArSh.Imm(asm.R0, 32),
-		asm.JSLT.Imm(asm.R0, 0, negLabel),
-		// Unexpected non-negative error code => syscall.EIO (5)
-		asm.LoadImm(dst, int64(bpfErrorTagErrno|uint64(linuxErrnoEIO)), asm.DWord),
-		asm.Ja.Label(doneLabel),
-	)
-	b.mark(negLabel)
-	b.emit(
+		asm.JSGE.Imm(asm.R0, 0, eioLabel),
+		asm.JSLT.Imm(asm.R0, -mir.MaxLinuxErrno, eioLabel),
 		asm.Neg.Imm(asm.R0, 0),
 		asm.Mov.Reg32(asm.R0, asm.R0),
 		asm.LoadImm(dst, int64(bpfErrorTagErrno), asm.DWord),
 		asm.Or.Reg(dst, asm.R0),
+		asm.Ja.Label(doneLabel),
+	)
+	b.mark(eioLabel)
+	b.emit(
+		asm.LoadImm(dst, int64(bpfErrorTagErrno|uint64(linuxErrnoEIO)), asm.DWord),
 	)
 	b.mark(doneLabel)
 }
