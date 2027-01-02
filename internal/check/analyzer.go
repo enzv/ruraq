@@ -270,6 +270,7 @@ func analyzeEntryIR(mod *ModuleIR, entry *FunctionIR, c programContract, path st
 	if _, err := specializePacketParametersIR(fns, flows, path); err != nil {
 		report(entry.Pos, err)
 	}
+	errnoCache := newErrnoSummaryCache(path, flows)
 	for _, fn := range fns {
 		flow := flows[fn]
 		report(fn.Pos, validateAnalyzerMutexFlowIR(fn, flow, res, path, fset, c))
@@ -279,7 +280,7 @@ func analyzeEntryIR(mod *ModuleIR, entry *FunctionIR, c programContract, path st
 		report(fn.Pos, planPacketsIR(flow, fn, c, fn == entry, fset))
 		for _, blk := range fn.Blocks {
 			for _, inst := range blk.Instructions {
-				analyzeInstIR(fn, inst, flow, c, fn == entry, path, report)
+				analyzeInstIR(fn, inst, flow, c, fn == entry, path, errnoCache, report)
 			}
 		}
 	}
@@ -291,7 +292,7 @@ func analyzeEntryIR(mod *ModuleIR, entry *FunctionIR, c programContract, path st
 	}
 }
 
-func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, c programContract, isEntry bool, path string, report func(token.Pos, error)) {
+func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, c programContract, isEntry bool, path string, errnoCache *errnoSummaryCache, report func(token.Pos, error)) {
 	errf := func(f string, a ...any) { report(inst.Position, aErr(f, a...)) }
 	isCh := func(id ValueID) bool {
 		if v := fn.Value(id); v != nil {
@@ -313,7 +314,7 @@ func analyzeInstIR(fn *FunctionIR, inst *InstructionIR, flow *functionAnalysis, 
 		}
 	case IROpReturn:
 		if isEntry && c.ReturnsErrno && len(inst.Args) == 1 {
-			if msg := validateEntryErrnoReturnIR(fn, inst.Args[0], path, flow); msg != "" {
+			if msg := validateEntryErrnoReturnIR(fn, inst.Args[0], path, flow, errnoCache); msg != "" {
 				errf("%s", msg)
 			}
 		}

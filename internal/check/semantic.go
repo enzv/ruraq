@@ -790,6 +790,10 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 			}
 		}
 	}
+	var errnoCache *errnoSummaryCache
+	if functionPlan.Entry && contract.ReturnsErrno {
+		errnoCache = newErrnoSummaryCache(packagePath, nil)
+	}
 	for _, block := range blocks {
 		for _, instruction := range block.Instructions {
 			if instruction == nil || analysis.OmittedRangeInstrsIR[instruction] {
@@ -799,7 +803,7 @@ func validateFunctionSemanticsIR(module *ModuleIR, function *FunctionIR, resourc
 				return err
 			}
 			if instruction.Operation == IROpReturn && functionPlan.Entry {
-				if err := validateEntryReturnPolicyIR(function, instruction, blocks, packagePath, fset, contract, analysis); err != nil {
+				if err := validateEntryReturnPolicyIR(function, instruction, blocks, packagePath, fset, contract, analysis, errnoCache); err != nil {
 					return err
 				}
 			}
@@ -3604,7 +3608,7 @@ func preservesDecisionIR(function *FunctionIR, result, previous ValueID) bool {
 		negated.Def.Token == token.SUB && len(negated.Def.Args) == 1 && negated.Def.Args[0] == previous
 }
 
-func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, blocks []*BlockIR, packagePath string, fset *token.FileSet, contract programContract, analysis *functionAnalysis) error {
+func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, blocks []*BlockIR, packagePath string, fset *token.FileSet, contract programContract, analysis *functionAnalysis, errnoCache *errnoSummaryCache) error {
 	if function == nil || returned == nil || returned.Operation != IROpReturn {
 		return nil
 	}
@@ -3627,7 +3631,7 @@ func validateEntryReturnPolicyIR(function *FunctionIR, returned *InstructionIR, 
 		return semanticError(fset, position, rejectProof, "entry return value is missing from semantic IR")
 	}
 	if contract.ReturnsErrno {
-		if msg := validateEntryErrnoReturnIR(function, returned.Args[0], packagePath, analysis); msg != "" {
+		if msg := validateEntryErrnoReturnIR(function, returned.Args[0], packagePath, analysis, errnoCache); msg != "" {
 			return semanticError(fset, position, rejectTarget, msg)
 		}
 	}

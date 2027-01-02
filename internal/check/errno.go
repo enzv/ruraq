@@ -93,14 +93,125 @@ func formatEntryErrnoDiagnostic(fact errnoFact) string {
 	return entryErrnoErrorPrefix
 }
 
+type errnoSummaryCache struct {
+	pkgPath   string
+	analyses  map[*FunctionIR]*functionAnalysis
+	summaries map[*FunctionIR][]errnoFact
+	visiting  map[*FunctionIR]bool
+}
+
+func newErrnoSummaryCache(pkgPath string, analyses map[*FunctionIR]*functionAnalysis) *errnoSummaryCache {
+	return &errnoSummaryCache{
+		pkgPath:   pkgPath,
+		analyses:  analyses,
+		summaries: make(map[*FunctionIR][]errnoFact),
+		visiting:  make(map[*FunctionIR]bool),
+	}
+}
+
+func (c *errnoSummaryCache) summarize(callee *FunctionIR) []errnoFact {
+	if c == nil || callee == nil || callee.Signature == nil {
+		return nil
+	}
+	if cached, ok := c.summaries[callee]; ok {
+		return cached
+	}
+	results := callee.Signature.Results()
+	if results == nil || results.Len() == 0 {
+		return nil
+	}
+	resCount := results.Len()
+	if c.visiting[callee] {
+		out := make([]errnoFact, resCount)
+		for i := range out {
+			if isErrorType(results.At(i).Type()) {
+				out[i] = errnoFact{
+					outcomes: mir.ErrorOutcomeUnknown,
+					witness:  errnoWitness{kind: errnoWitnessUnprovenCycle},
+				}
+			}
+		}
+		return out
+	}
+	if len(callee.Blocks) == 0 {
+		out := make([]errnoFact, resCount)
+		for i := range out {
+			if isErrorType(results.At(i).Type()) {
+				out[i] = errnoFact{
+					outcomes: mir.ErrorOutcomeUnknown,
+					witness:  errnoWitness{kind: errnoWitnessUnresolvedCall, producer: callee.RelName},
+				}
+			}
+		}
+		c.summaries[callee] = out
+		return out
+	}
+
+	c.visiting[callee] = true
+	defer delete(c.visiting, callee)
+
+	reachable := reachableBlockSetIR(callee)
+	out := make([]errnoFact, resCount)
+	sawReturn := false
+	var calleeAnalysis *functionAnalysis
+	if c.analyses != nil {
+		calleeAnalysis = c.analyses[callee]
+	}
+
+	for _, blk := range callee.Blocks {
+		if blk == nil || (len(reachable) > 0 && !reachable[blk]) {
+			continue
+		}
+		for _, inst := range blk.Instructions {
+			if inst == nil || inst.Operation != IROpReturn {
+				continue
+			}
+			sawReturn = true
+			if len(inst.Args) != resCount {
+				for i := range out {
+					if isErrorType(results.At(i).Type()) {
+						mergeErrnoFact(&out[i], errnoFact{
+							outcomes: mir.ErrorOutcomeUnknown,
+							witness:  errnoWitness{kind: errnoWitnessUnsupported, detail: "mismatched callee return arity"},
+						})
+					}
+				}
+				continue
+			}
+			for i := 0; i < resCount; i++ {
+				if !isErrorType(results.At(i).Type()) {
+					continue
+				}
+				f := analyzeErrnoValueIR(callee, inst.Args[i], c.pkgPath, calleeAnalysis, true, c)
+				mergeErrnoFact(&out[i], f)
+			}
+		}
+	}
+
+	for i := 0; i < resCount; i++ {
+		if !isErrorType(results.At(i).Type()) {
+			continue
+		}
+		if !sawReturn || (out[i].outcomes == 0 && out[i].params == 0) {
+			out[i] = errnoFact{
+				outcomes: mir.ErrorOutcomeUnknown,
+				witness:  errnoWitness{kind: errnoWitnessUnprovenCycle},
+			}
+		}
+	}
+
+	c.summaries[callee] = out
+	return out
+}
+
 // validateEntryErrnoReturnIR checks that retVal at an errno-returning entry
 // hook has a proven representation in the hook ABI, returning an empty string
 // when accepted or a deterministic diagnostic message when rejected.
-func validateEntryErrnoReturnIR(fn *FunctionIR, retVal ValueID, pkgPath string, analysis *functionAnalysis) string {
+func validateEntryErrnoReturnIR(fn *FunctionIR, retVal ValueID, pkgPath string, analysis *functionAnalysis, cache *errnoSummaryCache) string {
 	if fn == nil || retVal == NoValue {
 		return entryErrnoErrorPrefix
 	}
-	fact := analyzeErrnoValueIR(fn, retVal, pkgPath, analysis, false)
+	fact := analyzeErrnoValueIR(fn, retVal, pkgPath, analysis, false, cache)
 	if fact.permittedForEntry() {
 		return ""
 	}
@@ -129,7 +240,7 @@ func reachableBlockSetIR(fn *FunctionIR) map[*BlockIR]bool {
 	return seen
 }
 
-func analyzeErrnoValueIR(fn *FunctionIR, root ValueID, pkgPath string, analysis *functionAnalysis, allowParams bool) errnoFact {
+func analyzeErrnoValueIR(fn *FunctionIR, root ValueID, pkgPath string, analysis *functionAnalysis, allowParams bool, cache *errnoSummaryCache) errnoFact {
 	if fn == nil || root == NoValue {
 		return errnoFact{
 			outcomes: mir.ErrorOutcomeUnknown,
@@ -159,7 +270,7 @@ func analyzeErrnoValueIR(fn *FunctionIR, root ValueID, pkgPath string, analysis 
 	for len(discover) > 0 {
 		id := discover[0]
 		discover = discover[1:]
-		bf, nodeDeps := errnoNodeTransferIR(fn, id, pkgPath, analysis, reachable, paramIdx, allowParams)
+		bf, nodeDeps := errnoNodeTransferIR(fn, id, pkgPath, analysis, reachable, paramIdx, allowParams, cache)
 		base[id] = bf
 		if len(nodeDeps) > 0 {
 			deps[id] = nodeDeps
@@ -238,6 +349,7 @@ func errnoNodeTransferIR(
 	reachable map[*BlockIR]bool,
 	paramIdx map[ValueID]int,
 	allowParams bool,
+	cache *errnoSummaryCache,
 ) (errnoFact, []ValueID) {
 	val := fn.Value(id)
 	if val == nil {
@@ -296,7 +408,7 @@ func errnoNodeTransferIR(
 				witness:  errnoWitness{kind: errnoWitnessUnresolvedCall},
 			}, nil
 		}
-		return errnoCallResultTransferIR(inst.Call, 1, 0, pkgPath), nil
+		return errnoCallResultTransferIR(inst.Call, 1, 0, pkgPath, cache)
 
 	case IROpExtract:
 		if len(inst.Args) != 1 || !isErrorType(val.Type) {
@@ -319,7 +431,7 @@ func errnoNodeTransferIR(
 				witness:  errnoWitness{kind: errnoWitnessUnsupported, detail: "extracted error does not have a tuple call result"},
 			}, nil
 		}
-		return errnoCallResultTransferIR(tupleVal.Def.Call, tupleTyp.Len(), inst.FieldIdx, pkgPath), nil
+		return errnoCallResultTransferIR(tupleVal.Def.Call, tupleTyp.Len(), inst.FieldIdx, pkgPath, cache)
 
 	case IROpPhi:
 		var incoming []ValueID
@@ -407,7 +519,7 @@ func errnoMakeInterfaceTransferIR(fn *FunctionIR, inst *InstructionIR, analysis 
 	}
 }
 
-func errnoCallResultTransferIR(call *CallCommonIR, resultCount, resultIndex int, pkgPath string) errnoFact {
+func errnoCallResultTransferIR(call *CallCommonIR, resultCount, resultIndex int, pkgPath string, cache *errnoSummaryCache) (errnoFact, []ValueID) {
 	ext := call.ExternalFunction()
 	if contract, ok := mir.ResolveErrorResultContract(ext, pkgPath); ok {
 		if contract.ResultCount == resultCount && contract.ResultIndex == resultIndex {
@@ -420,7 +532,22 @@ func errnoCallResultTransferIR(call *CallCommonIR, resultCount, resultIndex int,
 					index:    resultIndex,
 				}
 			}
-			return fact
+			return fact, nil
+		}
+	}
+	if cache != nil && call.StaticCallee != nil && call.StaticResolution.VisitsBody() &&
+		len(call.StaticCallee.Blocks) > 0 && len(call.Args) == len(call.StaticCallee.Params) {
+		summaries := cache.summarize(call.StaticCallee)
+		if len(summaries) == resultCount && resultIndex >= 0 && resultIndex < len(summaries) {
+			s := summaries[resultIndex]
+			fact := errnoFact{outcomes: s.outcomes, witness: s.witness}
+			var argDeps []ValueID
+			for p := 0; p < len(call.Args) && p < 64; p++ {
+				if s.params&(uint64(1)<<uint(p)) != 0 {
+					argDeps = append(argDeps, call.Args[p])
+				}
+			}
+			return fact, argDeps
 		}
 	}
 	return errnoFact{
@@ -430,7 +557,7 @@ func errnoCallResultTransferIR(call *CallCommonIR, resultCount, resultIndex int,
 			producer: externalCallDisplayName(ext),
 			index:    resultIndex,
 		},
-	}
+	}, nil
 }
 
 func externalCallDisplayName(ext *ExternalFunc) string {

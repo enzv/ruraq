@@ -20893,3 +20893,184 @@ func EOFReturnErr(_ *ruraq.Syscall) error {
 	anDir := writeTempRuraqModule(t, map[string]string{"errno.go": anSrc})
 	analysistest.Run(t, anDir, Analyzer, ".")
 }
+
+func TestErrnoReturnPropagationInterprocedural(t *testing.T) {
+	btfSpec := writeSyntheticKsockBTF(t)
+	src := `package sample
+
+import (
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+//go:noinline
+func forwardNoInline(err error) error {
+	return err
+}
+
+//go:noinline
+func twoLevelNoInline(err error) error {
+	return forwardNoInline(err)
+}
+
+//go:noinline
+func paramOrEINVALNoInline(err error) error {
+	if err != nil {
+		return err
+	}
+	return syscall.EINVAL
+}
+
+func readSwapped() (error, uint64) {
+	v, err := ruraq.ProbeReadUser[uint64](0)
+	return err, v
+}
+
+func DirectWrapperNoInline(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return forwardNoInline(err)
+	}
+	conn.Close()
+	return nil
+}
+
+func TwoLevelWrapperNoInline(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return twoLevelNoInline(err)
+	}
+	return nil
+}
+
+func ParamOrEINVALWrapperNoInline(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	return paramOrEINVALNoInline(err)
+}
+
+func ReorderedTupleWrapper(_ *ruraq.Syscall) error {
+	err, _ := readSwapped()
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func ForwardUnsafeEOFNoInline(_ *ruraq.Syscall) error {
+	return forwardNoInline(io.EOF)
+}
+
+func ForwardUnsafeWriteNoInline(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return syscall.EIO
+	}
+	var buf [4]byte
+	_, werr := conn.Write(buf[:])
+	conn.Close()
+	if werr != nil {
+		return forwardNoInline(werr)
+	}
+	return nil
+}
+
+func ParamOrEINVALWithEOFNoInline(_ *ruraq.Syscall) error {
+	return paramOrEINVALNoInline(io.EOF)
+}
+`
+	modDir := writeTempRuraqModule(t, map[string]string{"wrap.go": src})
+	srcPath := filepath.Join(modDir, "wrap.go")
+	opts := &Options{License: "GPL", KernelBTF: btfSpec}
+
+	for _, name := range []string{
+		"DirectWrapperNoInline",
+		"TwoLevelWrapperNoInline",
+		"ParamOrEINVALWrapperNoInline",
+		"ReorderedTupleWrapper",
+	} {
+		if _, err := newCompiler().CompileObject(srcPath, name, ebpf.Syscall, opts); err != nil {
+			t.Fatalf("%s compile failed: %v", name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"ForwardUnsafeEOFNoInline", "entry error must be nil or syscall.Errno"},
+		{"ForwardUnsafeWriteNoInline", "UDPConn.Write may contain io.ErrShortWrite"},
+		{"ParamOrEINVALWithEOFNoInline", "entry error must be nil or syscall.Errno"},
+	} {
+		_, err := newCompiler().CompileObject(srcPath, tc.name, ebpf.Syscall, opts)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s compile err = %v, want substring %q", tc.name, err, tc.want)
+		}
+	}
+
+	// Verify Analyzer (which runs without inlining) makes identical decisions
+	// including call-site isolation when forward() is called with both safe and
+	// unsafe arguments in the same package.
+	anSrc := `package sample
+
+import (
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+func forward(err error) error { return err }
+
+func twoLevel(err error) error { return forward(err) }
+
+func readSwapped() (error, uint64) {
+	v, err := ruraq.ProbeReadUser[uint64](0)
+	return err, v
+}
+
+func SafeForward(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return twoLevel(err)
+	}
+	return nil
+}
+
+func SafeReordered(_ *ruraq.Syscall) error {
+	err, _ := readSwapped()
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func UnsafeForwardEOF(_ *ruraq.Syscall) error {
+	return forward(io.EOF) // want "entry error must be nil or syscall.Errno"
+}
+
+func UnsafeForwardWrite(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return syscall.EIO
+	}
+	var buf [4]byte
+	_, werr := conn.Write(buf[:])
+	conn.Close()
+	if werr != nil {
+		return forward(werr) // want "result 1 of UDPConn.Write may contain io.ErrShortWrite"
+	}
+	return nil
+}
+`
+	anDir := writeTempRuraqModule(t, map[string]string{"wrap.go": anSrc})
+	analysistest.Run(t, anDir, Analyzer, ".")
+}
