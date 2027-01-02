@@ -20566,3 +20566,140 @@ func TestFrameAccountingReconcilesAcrossCompileObjects(t *testing.T) {
 		}
 	}
 }
+
+func TestErrnoReturnPropagationCharacterization(t *testing.T) {
+	btfSpec := writeSyntheticKsockBTF(t)
+	src := `package sample
+
+import (
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+func DialExplicitEINVAL(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return syscall.EINVAL
+	}
+	conn.Close()
+	return nil
+}
+
+func DialReturnErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return err
+	}
+	conn.Close()
+	return nil
+}
+
+func ProbeReadUserReturnErr(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func WriteReturnErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return syscall.EIO
+	}
+	var buf [4]byte
+	_, werr := conn.Write(buf[:])
+	conn.Close()
+	if werr != nil {
+		return werr
+	}
+	return nil
+}
+
+func EOFReturnErr(_ *ruraq.Syscall) error {
+	return io.EOF
+}
+`
+	modDir := writeTempRuraqModule(t, map[string]string{"errno.go": src})
+	srcPath := filepath.Join(modDir, "errno.go")
+
+	opts := &Options{License: "GPL", KernelBTF: btfSpec}
+	if _, err := newCompiler().CompileObject(srcPath, "DialExplicitEINVAL", ebpf.Syscall, opts); err != nil {
+		t.Fatalf("DialExplicitEINVAL baseline failed: %v", err)
+	}
+	for _, name := range []string{"DialReturnErr", "ProbeReadUserReturnErr", "WriteReturnErr", "EOFReturnErr"} {
+		_, err := newCompiler().CompileObject(srcPath, name, ebpf.Syscall, opts)
+		if err == nil || !strings.Contains(err.Error(), "entry error must be nil or syscall.Errno") {
+			t.Fatalf("%s baseline err = %v, want entry error rejection", name, err)
+		}
+	}
+
+	// Verify the analyzer path independently rejects all four baseline entries.
+	anSrc := `package sample
+
+import (
+	"io"
+	"net"
+	"net/netip"
+	"syscall"
+
+	"ruraq.dev"
+)
+
+func DialExplicitEINVAL(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return syscall.EINVAL
+	}
+	conn.Close()
+	return nil
+}
+
+func DialReturnErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return err // want "entry error must be nil or syscall.Errno"
+	}
+	conn.Close()
+	return nil
+}
+
+func ProbeReadUserReturnErr(_ *ruraq.Syscall) error {
+	_, err := ruraq.ProbeReadUser[uint64](0)
+	if err != nil {
+		return err // want "entry error must be nil or syscall.Errno"
+	}
+	return nil
+}
+
+func WriteReturnErr(_ *ruraq.Syscall) error {
+	var invalid netip.AddrPort
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(invalid))
+	if err != nil {
+		return syscall.EIO
+	}
+	var buf [4]byte
+	_, werr := conn.Write(buf[:])
+	conn.Close()
+	if werr != nil {
+		return werr // want "entry error must be nil or syscall.Errno"
+	}
+	return nil
+}
+
+func EOFReturnErr(_ *ruraq.Syscall) error {
+	return io.EOF // want "entry error must be nil or syscall.Errno"
+}
+`
+	anDir := writeTempRuraqModule(t, map[string]string{"errno.go": anSrc})
+	analysistest.Run(t, anDir, Analyzer, ".")
+}
